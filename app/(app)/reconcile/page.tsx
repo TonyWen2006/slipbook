@@ -272,7 +272,7 @@ export default function ReconcilePage() {
           <CardDescription>
             {lang === "en"
               ? "Auto-detects GBK/UTF-8, skips preamble notes, and deduplicates by transaction ID."
-              : "自动识别编码、跳过前置说明行与“不计收支”行，按交易单号天然去重，支持整批撤销。"}
+              : "自动识别编码、跳过前置说明行与“不计收支”行，按交易单号自动去重，支持整批撤销。"}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">

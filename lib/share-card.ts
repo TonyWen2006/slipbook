@@ -90,7 +90,7 @@ export async function downloadMonthlyShareCard(data: ShareCardData): Promise<voi
     y += 96;
   }
 
-  // Optional AI Digest quote box
+  // Optional summary quote box
   if (data.insightText) {
     ctx.fillStyle = "#18181b";
     roundRect(ctx, 72, 1075, 936, 175, 24);
@@ -98,7 +98,7 @@ export async function downloadMonthlyShareCard(data: ShareCardData): Promise<voi
 
     ctx.fillStyle = "#a1a1aa";
     ctx.font = "600 22px system-ui, -apple-system, sans-serif";
-    ctx.fillText("AI INSIGHT", 110, 1122);
+    ctx.fillText("SUMMARY", 110, 1122);
 
     ctx.fillStyle = "#fafafa";
     ctx.font = "400 26px system-ui, -apple-system, sans-serif";
@@ -108,7 +108,7 @@ export async function downloadMonthlyShareCard(data: ShareCardData): Promise<voi
   // Footer
   ctx.fillStyle = "#a1a1aa";
   ctx.font = "500 22px system-ui, -apple-system, sans-serif";
-  ctx.fillText("Local-first AI Expense Copilot · rt-self-three.vercel.app", 80, 1305);
+  ctx.fillText("Receipt Tracker · Local-First Ledger · rt-self-three.vercel.app", 80, 1305);
 
   canvas.toBlob((blob) => {
     if (blob) {

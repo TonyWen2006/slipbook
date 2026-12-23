@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useRef, useState } from "react";
-import { Mic, MicOff, Sparkles, Loader2, Check } from "lucide-react";
+import { Mic, MicOff, PenLine, Loader2, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { localCreateExpense } from "@/lib/db/dexie";
@@ -20,9 +20,6 @@ interface SpeechRecognitionInstance {
   onend: (() => void) | null;
 }
 
-/**
- * V3 One-Sentence / Voice Quick Log bar ("午饭 45", "Starbucks 38 HKD").
- */
 export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
   const { lang } = useI18n();
   const { primaryCurrency, userId, cloudSyncEnabled, isOnline } = useLocalApp();
@@ -47,8 +44,8 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
     if (!SpeechRec) {
       setError(
         lang === "en"
-          ? "Browser voice input is not supported here. Type your expense instead."
-          : "当前浏览器不支持语音识别，请直接输入文字（如：午饭 45）。"
+          ? "Voice input is not supported in this browser. Type your expense instead."
+          : "当前浏览器不支持语音输入，请直接输入文字（如：午饭 45）。"
       );
       return;
     }
@@ -81,7 +78,6 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
 
     try {
       if (!isOnline) {
-        // Offline regex fallback: extract first number + rest as merchant
         const numMatch = trimmed.match(/(\d+(?:\.\d{1,2})?)/);
         if (!numMatch) {
           throw new Error(
@@ -109,9 +105,7 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
           },
           { userId, cloudSyncEnabled }
         );
-        setFeedback(
-          `${merchant} · ${formatMoney(amt, primaryCurrency)}`
-        );
+        setFeedback(`${merchant} · ${formatMoney(amt, primaryCurrency)}`);
         setText("");
         onLogged?.();
         return;
@@ -146,9 +140,7 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
         { userId, cloudSyncEnabled }
       );
 
-      setFeedback(
-        `${d.merchant_name} · ${formatMoney(d.total_amount, d.currency)}`
-      );
+      setFeedback(`${d.merchant_name} · ${formatMoney(d.total_amount, d.currency)}`);
       setText("");
       onLogged?.();
     } catch (err) {
@@ -159,13 +151,11 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
   };
 
   return (
-    <div className="rounded-xl border border-border bg-card p-3.5 space-y-2">
+    <div className="rounded-2xl border border-border/80 bg-card p-4 shadow-[0_1px_3px_rgba(0,0,0,0.03)] space-y-2.5">
       <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-        <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+        <PenLine className="h-3.5 w-3.5" />
         <span>
-          {lang === "en"
-            ? "One-sentence / Voice Quick Log"
-            : "一句话 / 语音极速记账"}
+          {lang === "en" ? "Quick Text / Voice Entry" : "文字 / 语音快速记账"}
         </span>
       </div>
 
@@ -179,7 +169,7 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
               : "例如：“午饭 45” 或 “星巴克咖啡 38 港币”"
           }
           disabled={loading}
-          className="h-9 flex-1 text-sm"
+          className="h-10 flex-1 rounded-xl text-sm"
         />
         <Button
           type="button"
@@ -188,26 +178,22 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
           onClick={toggleVoice}
           disabled={loading}
           title={lang === "en" ? "Voice input" : "语音输入"}
-          className="h-9 w-9 shrink-0"
+          className="h-10 w-10 shrink-0 rounded-xl"
         >
-          {listening ? (
-            <MicOff className="h-4 w-4" />
-          ) : (
-            <Mic className="h-4 w-4" />
-          )}
+          {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
         </Button>
         <Button
           type="submit"
           size="sm"
           disabled={loading || !text.trim()}
-          className="h-9 px-3 shrink-0"
+          className="h-10 rounded-xl px-4 shrink-0"
         >
           {loading ? (
             <Loader2 className="h-4 w-4 animate-spin" />
           ) : lang === "en" ? (
-            "Log"
+            "Save"
           ) : (
-            "秒记"
+            "记账"
           )}
         </Button>
       </form>
@@ -215,7 +201,7 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
       {feedback && (
         <p className="inline-flex items-center gap-1 text-xs text-emerald-700 font-medium">
           <Check className="h-3.5 w-3.5" />
-          {lang === "en" ? "Saved: " : "已秒记："}
+          {lang === "en" ? "Saved: " : "已记录："}
           {feedback}
         </p>
       )}

@@ -1,13 +1,13 @@
 {
   "name": "Receipt Tracker",
   "short_name": "Receipts",
-  "description": "Local-first AI receipt ledger, bill reconciliation & expense copilot",
+  "description": "Local-first receipt ledger, bill reconciliation and expense tracker",
   "start_url": "/dashboard",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#ffffff",
-  "theme_color": "#0a0a0a",
+  "background_color": "#f7f7f8",
+  "theme_color": "#111113",
   "icons": [
     {
       "src": "/icon-192x192.png",
@@ -36,8 +36,8 @@
       "icons": [{ "src": "/icon-192x192.png", "sizes": "192x192" }]
     },
     {
-      "name": "AI Assistant",
-      "short_name": "AI Chat",
+      "name": "Query Ledger",
+      "short_name": "Ask",
       "url": "/assistant",
       "icons": [{ "src": "/icon-192x192.png", "sizes": "192x192" }]
     }

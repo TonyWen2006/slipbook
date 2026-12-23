@@ -6,7 +6,7 @@ import { useLiveQuery } from "dexie-react-hooks";
 import {
   ScanLine,
   ArrowRight,
-  Sparkles,
+  FileText,
   Loader2,
   SlidersHorizontal,
   Share2,
@@ -559,23 +559,23 @@ export default function DashboardPage() {
         </Card>
       )}
 
-      {/* AI Digest */}
+      {/* Spending Summary */}
       {allExpenses.length > 0 && (
-        <Card className="border-border shadow-none py-4 gap-2 bg-secondary/20">
+        <Card className="py-4 gap-2">
           <CardHeader className="flex flex-row items-center justify-between gap-2 pb-0">
             <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-indigo-500" />
+              <FileText className="h-4 w-4 text-muted-foreground" />
               <CardTitle className="text-sm font-semibold">
-                {lang === "en" ? "AI Spending Digest" : "AI 消费洞察"}
+                {lang === "en" ? "Spending Summary" : "消费小结"}
               </CardTitle>
-              <div className="inline-flex rounded-md border border-border p-0.5 text-[11px] bg-background">
+              <div className="inline-flex rounded-md border border-border p-0.5 text-[11px] bg-secondary/50">
                 <button
                   type="button"
                   onClick={() => setDigestType("weekly")}
                   className={cn(
                     "rounded px-2 py-0.5",
                     digestType === "weekly"
-                      ? "bg-primary text-primary-foreground"
+                      ? "bg-card text-foreground shadow-xs"
                       : "text-muted-foreground"
                   )}
                 >
@@ -587,7 +587,7 @@ export default function DashboardPage() {
                   className={cn(
                     "rounded px-2 py-0.5",
                     digestType === "monthly"
-                      ? "bg-primary text-primary-foreground"
+                      ? "bg-card text-foreground shadow-xs"
                       : "text-muted-foreground"
                   )}
                 >
@@ -601,7 +601,7 @@ export default function DashboardPage() {
               variant="outline"
               onClick={() => void handleGenerateDigest()}
               disabled={generatingDigest || !isOnline}
-              className="h-7 gap-1 text-xs"
+              className="h-7 gap-1 rounded-full text-xs"
             >
               {generatingDigest && <Loader2 className="h-3 w-3 animate-spin" />}
               {latestDigest
@@ -610,7 +610,7 @@ export default function DashboardPage() {
                   : "刷新"
                 : lang === "en"
                   ? "Generate"
-                  : "生成洞察"}
+                  : "生成小结"}
             </Button>
           </CardHeader>
           <CardContent className="text-xs leading-relaxed text-foreground/90">
@@ -621,8 +621,8 @@ export default function DashboardPage() {
             ) : (
               <p className="text-muted-foreground">
                 {lang === "en"
-                  ? "Click Generate for a concise AI summary of your spending trends."
-                  : "点击「生成洞察」，AI 将基于本地精确账单提炼环比与异常支出提醒。"}
+                  ? "Click Generate to summarize recent spending changes and notable expenses."
+                  : "点击「生成小结」，根据本地账单汇总近期变化与大额消费提醒。"}
               </p>
             )}
           </CardContent>

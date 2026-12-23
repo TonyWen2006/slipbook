@@ -8,7 +8,7 @@ import {
   LayoutDashboard,
   ScanLine,
   ReceiptText,
-  Sparkles,
+  MessageSquareText,
   TrendingUp,
   Settings,
   Download,
@@ -16,6 +16,8 @@ import {
   Cloud,
   HardDrive,
   FileSpreadsheet,
+  Sun,
+  Moon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { db } from "@/lib/db/dexie";
@@ -33,6 +35,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const { isOnline, cloudSyncEnabled, userEmail, syncing } = useLocalApp();
   const [installEvent, setInstallEvent] =
     useState<BeforeInstallPromptEvent | null>(null);
+  const [darkMode, setDarkMode] = useState(false);
 
   const pendingCount =
     useLiveQuery(
@@ -45,6 +48,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           .count(),
       []
     ) ?? 0;
+
+  useEffect(() => {
+    const saved = localStorage.getItem("rt_theme");
+    const prefersDark =
+      saved === "dark" ||
+      (!saved && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+    setDarkMode(prefersDark);
+    document.documentElement.classList.toggle("dark", prefersDark);
+  }, []);
+
+  const toggleTheme = () => {
+    const next = !darkMode;
+    setDarkMode(next);
+    document.documentElement.classList.toggle("dark", next);
+    localStorage.setItem("rt_theme", next ? "dark" : "light");
+  };
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -67,7 +86,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     { href: "/expenses", label: lang === "en" ? "Expenses" : "账单", icon: ReceiptText },
     { href: "/reconcile", label: lang === "en" ? "Reconcile" : "导入对账", icon: FileSpreadsheet },
     { href: "/insights", label: lang === "en" ? "Insights" : "洞察", icon: TrendingUp },
-    { href: "/assistant", label: lang === "en" ? "AI Chat" : "查账", icon: Sparkles },
+    { href: "/assistant", label: lang === "en" ? "Ask" : "查账", icon: MessageSquareText },
   ];
 
   const mobileNav = [
@@ -80,19 +99,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen bg-background text-foreground flex flex-col">
-      <header className="sticky top-0 z-40 border-b border-border bg-background/95 backdrop-blur">
+      <header className="sticky top-0 z-40 border-b border-border/70 bg-card/85 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
           <Link
             href="/dashboard"
-            className="flex items-center gap-2 font-semibold tracking-tight"
+            className="flex items-center gap-2.5 font-semibold tracking-tight"
           >
-            <span className="flex h-7 w-7 items-center justify-center rounded-md bg-primary text-primary-foreground text-xs font-bold">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-bold shadow-xs">
               RT
             </span>
-            <span className="text-sm sm:text-base">Receipt Tracker</span>
+            <span className="text-sm sm:text-[15px]">Receipt Tracker</span>
           </Link>
 
-          <nav className="hidden md:flex items-center gap-0.5">
+          <nav className="hidden md:flex items-center gap-1 rounded-full bg-secondary/70 p-1">
             {desktopNav.map((item) => {
               const Icon = item.icon;
               const active = pathname === item.href;
@@ -101,10 +120,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   key={item.href}
                   href={item.href}
                   className={cn(
-                    "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                    "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-all",
                     active
-                      ? "bg-primary text-primary-foreground"
-                      : "text-muted-foreground hover:bg-secondary hover:text-foreground"
+                      ? "bg-card text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
                   )}
                 >
                   <Icon className="h-3.5 w-3.5" />
@@ -114,9 +133,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             })}
           </nav>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             {!isOnline ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-800">
                 <WifiOff className="h-3 w-3" />
                 {lang === "en" ? "Offline" : "离线"}
                 {pendingCount > 0 ? ` (${pendingCount})` : ""}
@@ -124,15 +143,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             ) : cloudSyncEnabled && userEmail ? (
               <Link
                 href="/settings"
-                className="hidden sm:inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
+                className="hidden sm:inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900"
               >
                 <Cloud className="h-3 w-3" />
                 {syncing
                   ? lang === "en"
-                    ? "Syncing..."
+                    ? "Syncing"
                     : "同步中"
                   : pendingCount > 0
-                    ? `${pendingCount} pending`
+                    ? `${pendingCount}`
                     : lang === "en"
                       ? "Synced"
                       : "云同步"}
@@ -140,7 +159,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             ) : (
               <Link
                 href="/settings"
-                className="hidden sm:inline-flex items-center gap-1 rounded-full border border-border bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                className="hidden sm:inline-flex items-center gap-1 rounded-full border border-border bg-secondary/70 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors"
               >
                 <HardDrive className="h-3 w-3" />
                 {lang === "en" ? "Local" : "本地"}
@@ -150,14 +169,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Link
               href="/assistant"
               className={cn(
-                "md:hidden inline-flex h-8 w-8 items-center justify-center rounded-md",
+                "md:hidden inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors",
                 pathname === "/assistant"
                   ? "bg-primary text-primary-foreground"
                   : "text-muted-foreground hover:bg-secondary"
               )}
-              title="AI Chat"
+              title={lang === "en" ? "Ask" : "查账"}
             >
-              <Sparkles className="h-4 w-4" />
+              <MessageSquareText className="h-4 w-4" />
             </Link>
 
             {installEvent && (
@@ -165,7 +184,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 variant="outline"
                 size="sm"
                 onClick={handleInstall}
-                className="h-8 gap-1 text-xs"
+                className="h-8 gap-1 rounded-full text-xs"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span className="hidden lg:inline">
@@ -176,9 +195,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <Button
               variant="ghost"
+              size="icon-sm"
+              onClick={toggleTheme}
+              className="h-8 w-8 rounded-full text-muted-foreground hover:text-foreground"
+              title={darkMode ? "Light mode" : "Dark mode"}
+            >
+              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
+
+            <Button
+              variant="ghost"
               size="sm"
               onClick={toggleLang}
-              className="h-8 px-2 text-xs font-medium"
+              className="h-8 rounded-full px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
             >
               {lang === "en" ? "中文" : "EN"}
             </Button>
@@ -186,7 +215,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Link
               href="/settings"
               className={cn(
-                "inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors",
+                "inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors",
                 pathname === "/settings"
                   ? "bg-primary text-primary-foreground"
                   : "text-muted-foreground hover:bg-secondary hover:text-foreground"
@@ -199,11 +228,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 md:pb-10">
+      <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-7 pb-24 md:pb-12">
         {children}
       </main>
 
-      <nav className="fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-background/95 backdrop-blur md:hidden pb-safe">
+      <nav className="fixed bottom-0 left-0 right-0 z-40 border-t border-border/70 bg-card/90 backdrop-blur-md md:hidden pb-safe">
         <div className="mx-auto grid h-16 max-w-md grid-cols-5 items-center px-2">
           {mobileNav.map((item) => {
             const Icon = item.icon;
@@ -215,7 +244,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   href={item.href}
                   className="flex flex-col items-center justify-center"
                 >
-                  <span className="flex h-11 w-11 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-sm transition-transform active:scale-95">
+                  <span className="flex h-11 w-11 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-md transition-transform active:scale-95">
                     <Icon className="h-5 w-5" />
                   </span>
                 </Link>

@@ -10,7 +10,7 @@ import {
   RotateCcw,
   CheckCircle2,
   PenLine,
-  Sparkles,
+  RefreshCw,
   AlertTriangle,
   WifiOff,
   Zap,
@@ -222,7 +222,7 @@ function ScanPageContent() {
             type: "expense",
             account_id: "acc-octopus",
             merchant_name:
-              lang === "en" ? "Pending AI Scan (Offline)" : "离线待识别小票",
+              lang === "en" ? "Pending Scan (Offline)" : "离线待识别小票",
             transaction_date: getTodayISO(),
             total_amount: 0,
             currency: primaryCurrency,
@@ -230,8 +230,8 @@ function ScanPageContent() {
             items: [],
             notes:
               lang === "en"
-                ? "Captured offline — will auto-extract when back online."
-                : "断网拍摄，联网后将自动触发 AI 识别。",
+                ? "Captured offline — will scan automatically once back online."
+                : "断网拍摄，联网后将自动识别。",
             tags: ["offline-pending"],
             status: "draft",
           },
@@ -532,8 +532,8 @@ function ScanPageContent() {
           <WifiOff className="h-4 w-4 shrink-0" />
           <span>
             {lang === "en"
-              ? "Offline mode: photos are saved locally and auto-scanned once back online."
-              : "当前离线：拍摄的小票将先存入本地队列，联网后自动触发 AI 识别。"}
+              ? "Offline mode: photos are saved locally and scanned once back online."
+              : "当前离线：拍摄的小票将先存入本地队列，联网后自动识别。"}
           </span>
         </div>
       )}
@@ -633,11 +633,11 @@ function ScanPageContent() {
       {stage === "review" && (
         <div className="space-y-4">
           {cacheHit && (
-            <div className="flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs text-emerald-800">
+            <div className="flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
               <Zap className="h-3.5 w-3.5" />
               {lang === "en"
-                ? "Instant cache hit — 0ms & 0 AI quota used."
-                : "命中本地识别缓存 — 0 毫秒秒出结果，未消耗 AI 额度。"}
+                ? "Loaded previous scan result from local cache."
+                : "已从本地缓存读取上次识别结果。"}
             </div>
           )}
 
@@ -682,7 +682,7 @@ function ScanPageContent() {
                       }
                       className="h-8 gap-1.5 text-xs"
                     >
-                      <Sparkles className="h-3.5 w-3.5" />
+                      <RefreshCw className="h-3.5 w-3.5" />
                       {t.scan.reExtract}
                     </Button>
                   </div>

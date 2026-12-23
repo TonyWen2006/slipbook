@@ -414,8 +414,8 @@ export default function InsightsPage() {
             <Card className="border-border shadow-none">
               <CardContent className="py-12 text-center text-sm text-muted-foreground">
                 {lang === "en"
-                  ? "No warranty receipts archived yet. AI auto-flags electronics/appliances, or toggle 'Warranty Proof' on any expense."
-                  : "暂无保修凭证归档。AI 识别电子产品/家电小票时会自动打标，你也可以在任意账单中手动勾选「保修凭证」。"}
+                  ? "No warranty receipts archived yet. Electronics and appliances are flagged automatically, or toggle 'Warranty Proof' on any expense."
+                  : "暂无保修凭证归档。识别电子产品或家电小票时会自动标记，你也可以在任意账单中手动勾选「保修凭证」。"}
               </CardContent>
             </Card>
           ) : (

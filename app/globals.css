@@ -30,47 +30,47 @@
 }
 
 :root {
-  --radius: 0.5rem;
-  --background: #ffffff;
-  --foreground: #0a0a0a;
+  --radius: 0.625rem;
+  --background: #f7f7f8;
+  --foreground: #09090b;
   --card: #ffffff;
-  --card-foreground: #0a0a0a;
+  --card-foreground: #09090b;
   --popover: #ffffff;
-  --popover-foreground: #0a0a0a;
-  --primary: #0a0a0a;
+  --popover-foreground: #09090b;
+  --primary: #111113;
   --primary-foreground: #fafafa;
-  --secondary: #f4f4f5;
+  --secondary: #f1f1f3;
   --secondary-foreground: #18181b;
-  --muted: #f4f4f5;
+  --muted: #f1f1f3;
   --muted-foreground: #71717a;
-  --accent: #f4f4f5;
+  --accent: #ececef;
   --accent-foreground: #18181b;
   --destructive: #dc2626;
   --destructive-foreground: #fafafa;
-  --border: #e4e4e7;
-  --input: #e4e4e7;
-  --ring: #0a0a0a;
+  --border: #e5e5e8;
+  --input: #e2e2e6;
+  --ring: #18181b;
 }
 
 .dark {
   --background: #09090b;
   --foreground: #fafafa;
-  --card: #09090b;
+  --card: #121215;
   --card-foreground: #fafafa;
-  --popover: #09090b;
+  --popover: #121215;
   --popover-foreground: #fafafa;
   --primary: #fafafa;
   --primary-foreground: #09090b;
-  --secondary: #27272a;
+  --secondary: #1e1e22;
   --secondary-foreground: #fafafa;
-  --muted: #27272a;
+  --muted: #1e1e22;
   --muted-foreground: #a1a1aa;
-  --accent: #27272a;
+  --accent: #27272c;
   --accent-foreground: #fafafa;
   --destructive: #ef4444;
   --destructive-foreground: #fafafa;
-  --border: #27272a;
-  --input: #27272a;
+  --border: #26262b;
+  --input: #2c2c32;
   --ring: #d4d4d8;
 }
 
@@ -79,12 +79,15 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground antialiased;
+    @apply bg-background text-foreground antialiased selection:bg-primary/15;
     font-feature-settings: "rlig" 1, "calt" 1;
   }
 }
 
-/* Safe area padding for iOS/Android standalone PWA bottom nav */
+.font-mono {
+  font-variant-numeric: tabular-nums;
+}
+
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }

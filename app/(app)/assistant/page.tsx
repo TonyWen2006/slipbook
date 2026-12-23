@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Send, Sparkles, Loader2 } from "lucide-react";
+import { Send, MessageSquareText, Loader2, ArrowUpRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -59,12 +59,10 @@ export default function AssistantPage() {
     const q = questionText.trim();
     if (!q || loading) return;
 
-    const userMsg: ChatMessage = {
-      id: crypto.randomUUID(),
-      role: "user",
-      content: q,
-    };
-    setMessages((prev) => [...prev, userMsg]);
+    setMessages((prev) => [
+      ...prev,
+      { id: crypto.randomUUID(), role: "user", content: q },
+    ]);
     setInput("");
     setLoading(true);
 
@@ -72,12 +70,11 @@ export default function AssistantPage() {
       if (!isOnline) {
         throw new Error(
           lang === "en"
-            ? "AI Chat requires an internet connection."
-            : "自然语言查账需要联网使用。"
+            ? "Querying requires an internet connection."
+            : "查账功能需要联网使用。"
         );
       }
 
-      // Step 1: Text-to-Filter (AI returns structured filter parameters)
       const planRes = await fetch("/api/ai/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -85,15 +82,11 @@ export default function AssistantPage() {
       });
       const planJson = await planRes.json();
       if (!planRes.ok || !planJson.success) {
-        throw new Error(planJson.error || "Query planning failed");
+        throw new Error(planJson.error || "Query failed");
       }
 
       const filter: QueryFilter = planJson.filter ?? {};
-
-      // Step 2: Execute exact deterministic query locally on Dexie (zero LLM math error!)
-      const all = await db.expenses
-        .filter((e) => !e.is_deleted)
-        .toArray();
+      const all = await db.expenses.filter((e) => !e.is_deleted).toArray();
 
       let matched = all.filter((e) => {
         if (filter.dateFrom && e.transaction_date < filter.dateFrom) return false;
@@ -163,7 +156,6 @@ export default function AssistantPage() {
         })),
       };
 
-      // Step 3: Let AI summarize the exact numbers into a crisp natural-language reply
       const ansRes = await fetch("/api/ai/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -171,7 +163,7 @@ export default function AssistantPage() {
       });
       const ansJson = await ansRes.json();
       if (!ansRes.ok || !ansJson.success) {
-        throw new Error(ansJson.error || "Failed to generate answer");
+        throw new Error(ansJson.error || "Failed to generate reply");
       }
 
       setMessages((prev) => [
@@ -201,38 +193,41 @@ export default function AssistantPage() {
   };
 
   return (
-    <div className="mx-auto max-w-2xl space-y-5">
-      <div className="space-y-1">
-        <div className="flex items-center gap-2">
-          <Sparkles className="h-5 w-5 text-indigo-500" />
-          <h1 className="text-2xl font-semibold tracking-tight">
-            {lang === "en" ? "Chat with Receipts" : "AI 自然语言查账"}
-          </h1>
+    <div className="mx-auto max-w-2xl space-y-6">
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-secondary text-foreground">
+            <MessageSquareText className="h-4.5 w-4.5" />
+          </span>
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">
+              {lang === "en" ? "Ask Your Ledger" : "查账"}
+            </h1>
+            <p className="text-xs text-muted-foreground">
+              {lang === "en"
+                ? "Ask questions in plain language to search and summarize your local records."
+                : "输入你想查的账单问题，在本地账单中检索并汇总结果。"}
+            </p>
+          </div>
         </div>
-        <p className="text-sm text-muted-foreground">
-          {lang === "en"
-            ? "Ask anything about your expenses — exact math is computed locally on your device."
-            : "直接用自然语言提问，AI 生成查询条件并在本地数据库精准计算，零幻觉出数。"}
-        </p>
       </div>
 
-      {/* Suggestion Chips */}
       {messages.length === 0 && (
-        <div className="flex flex-wrap gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           {suggestions.map((s) => (
             <button
               key={s}
               type="button"
               onClick={() => void handleAsk(s)}
-              className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-left hover:bg-secondary transition-colors"
+              className="group flex flex-col justify-between gap-2 rounded-2xl border border-border/80 bg-card p-3.5 text-left text-xs leading-relaxed shadow-[0_1px_2px_rgba(0,0,0,0.02)] hover:border-foreground/30 hover:bg-secondary/40 transition-all"
             >
-              {s}
+              <span className="text-foreground/90 font-medium">{s}</span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground self-end transition-colors" />
             </button>
           ))}
         </div>
       )}
 
-      {/* Conversation Thread */}
       <div className="space-y-4">
         {messages.map((msg) => (
           <div
@@ -244,10 +239,10 @@ export default function AssistantPage() {
           >
             <div
               className={cn(
-                "rounded-xl px-4 py-2.5 text-sm leading-relaxed max-w-[88%]",
+                "rounded-2xl px-4 py-3 text-sm leading-relaxed max-w-[88%]",
                 msg.role === "user"
-                  ? "bg-primary text-primary-foreground"
-                  : "border border-border bg-card text-foreground"
+                  ? "bg-primary text-primary-foreground rounded-br-md"
+                  : "border border-border/80 bg-card text-foreground rounded-bl-md shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
               )}
             >
               {msg.content}
@@ -256,10 +251,7 @@ export default function AssistantPage() {
             {msg.matchedExpenses && msg.matchedExpenses.length > 0 && (
               <div className="space-y-1.5 pl-1">
                 {msg.matchedExpenses.map((e) => (
-                  <Card
-                    key={e.id}
-                    className="border-border shadow-none py-2.5 px-3.5"
-                  >
+                  <Card key={e.id} className="py-2.5 px-4 rounded-xl">
                     <CardContent className="flex items-center justify-between gap-2 p-0 text-xs">
                       <div className="min-w-0 flex items-center gap-2">
                         <span className="font-medium truncate">
@@ -290,20 +282,19 @@ export default function AssistantPage() {
         ))}
 
         {loading && (
-          <div className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground">
+          <div className="inline-flex items-center gap-2 rounded-2xl border border-border/80 bg-card px-4 py-2.5 text-xs text-muted-foreground">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            {lang === "en" ? "Querying local database..." : "正在检索本地账单..."}
+            {lang === "en" ? "Searching local records..." : "正在检索本地账单..."}
           </div>
         )}
       </div>
 
-      {/* Input Bar */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
           void handleAsk(input);
         }}
-        className="flex gap-2 pt-2"
+        className="flex items-center gap-2 rounded-2xl border border-border/80 bg-card p-1.5 shadow-[0_2px_8px_rgba(0,0,0,0.04)]"
       >
         <Input
           value={input}
@@ -314,12 +305,12 @@ export default function AssistantPage() {
               : "输入你想查的账单问题..."
           }
           disabled={loading}
-          className="h-10 flex-1"
+          className="h-10 flex-1 border-0 bg-transparent shadow-none focus-visible:ring-0"
         />
         <Button
           type="submit"
           disabled={loading || !input.trim()}
-          className="h-10 px-4"
+          className="h-10 w-10 rounded-xl p-0 shrink-0"
         >
           <Send className="h-4 w-4" />
         </Button>

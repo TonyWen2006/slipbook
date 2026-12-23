@@ -9,13 +9,13 @@ export const viewport: Viewport = {
   initialScale: 1,
   maximumScale: 1,
   viewportFit: "cover",
-  themeColor: "#0a0a0a",
+  themeColor: "#111113",
 };
 
 export const metadata: Metadata = {
-  title: "Receipt Tracker V2 — Local-First AI Expense Copilot",
+  title: "Receipt Tracker — Local-First Receipt & Expense Ledger",
   description:
-    "Offline-ready Local-first AI receipt scanner, batch statement importer, price tracker, and natural-language expense assistant.",
+    "Offline-ready local-first receipt scanner, bill importer, reconciliation, and personal expense ledger.",
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
