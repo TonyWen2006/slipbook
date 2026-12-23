@@ -26,6 +26,7 @@ import {
   createDefaultOnboardingState,
   incrementVisitCount,
   loadOnboardingState,
+  markTaskDone,
   subscribeOnboarding,
   type OnboardingState,
 } from "@/lib/onboarding";
@@ -33,12 +34,18 @@ import { REAL_LEDGER_ID, SANDBOX_LEDGER_ID } from "@/lib/sample-data";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import type { Currency } from "@/lib/types/expense";
 
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
 interface LocalAppContextValue {
   isOnline: boolean;
   storagePersisted: boolean;
   recheckStoragePersisted: () => Promise<boolean>;
   isStandalonePwa: boolean;
   isIOSDevice: boolean;
+  canInstallPwa: boolean;
+  promptInstallPwa: () => Promise<"accepted" | "dismissed" | "unavailable">;
   userId: string;
   userEmail: string | null;
   cloudSyncEnabled: boolean;
@@ -65,6 +72,8 @@ const LocalAppContext = createContext<LocalAppContextValue>({
   recheckStoragePersisted: async () => false,
   isStandalonePwa: false,
   isIOSDevice: false,
+  canInstallPwa: false,
+  promptInstallPwa: async () => "unavailable",
   userId: "local",
   userEmail: null,
   cloudSyncEnabled: false,
@@ -93,6 +102,8 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
   const [storagePersisted, setStoragePersisted] = useState(false);
   const [isStandalonePwa, setIsStandalonePwa] = useState(false);
   const [isIOSDevice, setIsIOSDevice] = useState(false);
+  const [installPromptEvent, setInstallPromptEvent] =
+    useState<BeforeInstallPromptEvent | null>(null);
   const [userId, setUserId] = useState("local");
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [cloudSyncEnabled, setCloudSyncState] = useState(false);
@@ -110,6 +121,24 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
     setStoragePersisted(ok);
     return ok;
   }, []);
+
+  const promptInstallPwa = useCallback(async (): Promise<
+    "accepted" | "dismissed" | "unavailable"
+  > => {
+    if (!installPromptEvent) return "unavailable";
+    try {
+      const outcome = await installPromptEvent.prompt();
+      setInstallPromptEvent(null);
+      if (outcome?.outcome === "accepted") {
+        setIsStandalonePwa(true);
+        markTaskDone("install_pwa");
+        return "accepted";
+      }
+      return "dismissed";
+    } catch {
+      return "unavailable";
+    }
+  }, [installPromptEvent]);
 
   const setCloudSyncEnabled = useCallback((enabled: boolean) => {
     setCloudSyncState(enabled);
@@ -228,9 +257,24 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
 
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
+
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPromptEvent(e as BeforeInstallPromptEvent);
+    };
+    const handleAppInstalled = () => {
+      setInstallPromptEvent(null);
+      setIsStandalonePwa(true);
+      markTaskDone("install_pwa");
+    };
+    window.addEventListener("beforeinstallprompt", handleBeforeInstall);
+    window.addEventListener("appinstalled", handleAppInstalled);
+
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
+      window.removeEventListener("appinstalled", handleAppInstalled);
     };
   }, [triggerSync]);
 
@@ -251,6 +295,8 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
         recheckStoragePersisted,
         isStandalonePwa,
         isIOSDevice,
+        canInstallPwa: Boolean(installPromptEvent),
+        promptInstallPwa,
         userId,
         userEmail,
         cloudSyncEnabled,

@@ -35,10 +35,6 @@ import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 import { cn } from "@/lib/utils";
 
-interface BeforeInstallPromptEvent extends Event {
-  prompt(): Promise<{ outcome: "accepted" | "dismissed" }>;
-}
-
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -53,9 +49,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     onboarding,
     isStandalonePwa,
     isIOSDevice,
+    canInstallPwa,
+    promptInstallPwa,
   } = useLocalApp();
-  const [installEvent, setInstallEvent] =
-    useState<BeforeInstallPromptEvent | null>(null);
   const [darkMode, setDarkMode] = useState(false);
   const [showExitSandboxChoice, setShowExitSandboxChoice] = useState(false);
 
@@ -102,19 +98,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     localStorage.setItem("rt_theme", next ? "dark" : "light");
   };
 
-  useEffect(() => {
-    const handler = (e: Event) => {
-      e.preventDefault();
-      setInstallEvent(e as BeforeInstallPromptEvent);
-    };
-    window.addEventListener("beforeinstallprompt", handler);
-    return () => window.removeEventListener("beforeinstallprompt", handler);
-  }, []);
-
   const handleInstall = async () => {
-    if (!installEvent) return;
-    await installEvent.prompt();
-    setInstallEvent(null);
+    await promptInstallPwa();
   };
 
   const handleExitSandbox = async (keepSamples: boolean) => {
@@ -310,7 +295,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </Link>
             )}
 
-            {installEvent && (
+            {canInstallPwa && (
               <Button
                 variant="outline"
                 size="sm"

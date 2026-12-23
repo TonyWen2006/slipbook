@@ -74,6 +74,10 @@ export default function SettingsPage() {
   const { t, lang } = useI18n();
   const {
     storagePersisted,
+    isStandalonePwa,
+    isIOSDevice,
+    canInstallPwa,
+    promptInstallPwa,
     userEmail,
     cloudSyncEnabled,
     setCloudSyncEnabled,
@@ -122,6 +126,8 @@ export default function SettingsPage() {
     null
   );
   const [restoreNotice, setRestoreNotice] = useState<string | null>(null);
+  const [showInstallSteps, setShowInstallSteps] = useState(false);
+  const [installMessage, setInstallMessage] = useState<string | null>(null);
 
   // Account form state
   const [newAccName, setNewAccName] = useState("");
@@ -402,6 +408,135 @@ export default function SettingsPage() {
           </p>
         </div>
       )}
+
+      {/* Install / Add to Home Screen Card */}
+      <Card className="border-border shadow-none">
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base flex items-center gap-2">
+            <Smartphone className="h-4 w-4" />
+            {lang === "en" ? "Add to Home Screen" : "添加到桌面（Add to Home Screen）"}
+          </CardTitle>
+          <CardDescription>
+            {lang === "en"
+              ? "Install Slipbook onto your phone or desktop for 1-tap launch, Share-to-Log, and protection against browser cache cleanup."
+              : "将 Slipbook 作为独立应用安装到手机主屏或电脑桌面，支持离线启动、系统分享记账，并防止 Safari 7 天清理本地数据。"}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {isStandalonePwa ? (
+            <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+              <span>
+                {lang === "en"
+                  ? "Slipbook is already installed on your Home Screen / Desktop."
+                  : "已安装到桌面并正在以独立应用模式运行 ✓"}
+              </span>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  onClick={async () => {
+                    setInstallMessage(null);
+                    if (canInstallPwa) {
+                      const res = await promptInstallPwa();
+                      if (res === "accepted") {
+                        setInstallMessage(
+                          lang === "en"
+                            ? "Installed! You can now open Slipbook from your home screen."
+                            : "安装成功！现在可以从桌面直接打开 Slipbook。"
+                        );
+                      } else if (res === "dismissed") {
+                        setInstallMessage(
+                          lang === "en"
+                            ? "Install prompt dismissed. You can install anytime from here."
+                            : "已取消安装，随时可以在这里重新添加到桌面。"
+                        );
+                      }
+                    } else {
+                      setShowInstallSteps((v) => !v);
+                    }
+                  }}
+                  className="h-9 gap-1.5 text-xs"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {canInstallPwa
+                    ? lang === "en"
+                      ? "Add to Home Screen"
+                      : "一键安装到桌面"
+                    : lang === "en"
+                      ? "Add to Home Screen (Steps)"
+                      : "添加到桌面（查看步骤）"}
+                </Button>
+
+                {!canInstallPwa && (
+                  <span className="text-xs text-muted-foreground">
+                    {isIOSDevice
+                      ? lang === "en"
+                        ? "Safari: Share → Add to Home Screen"
+                        : "iPhone Safari：点底部「分享」→「添加到主屏幕」"
+                      : lang === "en"
+                        ? "Or click the install icon in your browser address bar"
+                        : "也可点击浏览器地址栏右侧的安装图标"}
+                  </span>
+                )}
+              </div>
+
+              {installMessage && (
+                <p className="text-xs text-emerald-700 font-medium">
+                  {installMessage}
+                </p>
+              )}
+
+              {showInstallSteps && (
+                <div className="rounded-xl border border-border bg-secondary/40 p-3.5 text-xs space-y-2 text-muted-foreground leading-relaxed">
+                  {isIOSDevice ? (
+                    <ol className="list-decimal pl-4 space-y-1">
+                      <li>
+                        {lang === "en"
+                          ? "Tap the Share button (square with upward arrow) at the bottom of Safari."
+                          : "点击 Safari 底部中央的「分享」按钮（方框带向上箭头）。"}
+                      </li>
+                      <li>
+                        {lang === "en"
+                          ? 'Scroll down and tap "Add to Home Screen".'
+                          : "向下滑动，点击「添加到主屏幕」。"}
+                      </li>
+                      <li>
+                        {lang === "en"
+                          ? 'Tap "Add" in the top-right corner.'
+                          : "点击右上角「添加」，桌面上就会出现 Slipbook 应用图标。"}
+                      </li>
+                    </ol>
+                  ) : (
+                    <ol className="list-decimal pl-4 space-y-1">
+                      <li>
+                        <strong className="text-foreground">Chrome / Edge：</strong>
+                        {lang === "en"
+                          ? 'Click the Install icon (⊕) at the right end of the address bar, or open menu (⋮) → "Install Slipbook" / "Add to Home Screen".'
+                          : "点击地址栏右侧的「安装」图标，或打开右上角菜单（⋮）→「安装 Slipbook / 添加到主屏幕」。"}
+                      </li>
+                      <li>
+                        <strong className="text-foreground">iPhone / iPad Safari：</strong>
+                        {lang === "en"
+                          ? 'Tap Share → "Add to Home Screen" → "Add".'
+                          : "点底部「分享」→「添加到主屏幕」→「添加」。"}
+                      </li>
+                      <li>
+                        <strong className="text-foreground">Mac Safari：</strong>
+                        {lang === "en"
+                          ? 'Menu bar File → "Add to Dock…".'
+                          : "顶部菜单栏「文件」→「添加到程序坞」。"}
+                      </li>
+                    </ol>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* 1. Accounts Manager */}
       <Card className="border-border shadow-none">
