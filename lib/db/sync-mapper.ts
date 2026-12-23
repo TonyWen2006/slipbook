@@ -33,6 +33,7 @@ export interface RemoteExpenseRow {
   status: "draft" | "confirmed";
   version: number;
   schema_version: number;
+  deleted_at: string | null;
   created_at?: string;
   updated_at: string;
 }
@@ -77,6 +78,7 @@ export function toRemoteExpense(
     status: exp.status === "draft" ? "draft" : "confirmed",
     version: exp.version ?? 1,
     schema_version: SYNC_SCHEMA_VERSION,
+    deleted_at: exp.is_deleted ? exp.updated_at || new Date().toISOString() : null,
     updated_at: exp.updated_at,
   };
 }
@@ -126,9 +128,80 @@ export function fromRemoteExpense(row: any, local?: Expense): Expense {
     is_recurring: Boolean(row.is_recurring ?? local?.is_recurring ?? false),
     status: row.status === "draft" ? "draft" : "confirmed",
     sync_status: "synced",
-    is_deleted: false,
+    is_deleted: Boolean(row.deleted_at),
     version: Number(row.version ?? local?.version ?? 1),
     created_at: String(row.created_at ?? local?.created_at ?? ""),
     updated_at: String(row.updated_at ?? ""),
   };
+}
+
+export type SyncMergeDecision =
+  | { action: "apply_remote"; reason: string }
+  | { action: "delete_local"; reason: string }
+  | { action: "keep_local"; reason: string }
+  | { action: "conflict"; reason: string };
+
+/**
+ * Pure conflict-aware merge decision:
+ * - Parses timestamps as numeric UTC milliseconds (immune to `.123Z` vs `.123456+00:00` string skew)
+ * - Respects tombstones (`remoteDeleted`) so deletes propagate cleanly across devices
+ * - Flags concurrent edits (pending local edit + newer/divergent remote) as `conflict`
+ */
+export function resolveSyncMerge(
+  local: Expense | undefined,
+  remote: Expense,
+  remoteDeleted: boolean
+): SyncMergeDecision {
+  if (!local) {
+    return remoteDeleted
+      ? { action: "keep_local", reason: "Remote tombstone for unseen record" }
+      : { action: "apply_remote", reason: "New remote record" };
+  }
+
+  // Local soft-delete waiting to push wins unless remote was also edited after delete
+  if (local.is_deleted && local.sync_status === "pending") {
+    return { action: "keep_local", reason: "Pending local soft-delete" };
+  }
+
+  if (remoteDeleted) {
+    if (local.sync_status === "pending") {
+      return {
+        action: "conflict",
+        reason: "Remote deleted while local has unsynced edits",
+      };
+    }
+    return {
+      action: "delete_local",
+      reason: "Remote soft-delete tombstone propagated",
+    };
+  }
+
+  const localEpoch = Date.parse(local.updated_at || "") || 0;
+  const remoteEpoch = Date.parse(remote.updated_at || "") || 0;
+  const localVer = local.version ?? 1;
+  const remoteVer = remote.version ?? 1;
+
+  // Concurrent modification detection: local has unsynced edits AND remote moved forward
+  if (local.sync_status === "pending") {
+    const contentDiffers =
+      local.merchant_name !== remote.merchant_name ||
+      Math.abs(local.total_amount - remote.total_amount) >= 0.01 ||
+      local.category !== remote.category ||
+      local.transaction_date !== remote.transaction_date;
+
+    if (contentDiffers && (remoteVer >= localVer || remoteEpoch > localEpoch)) {
+      return {
+        action: "conflict",
+        reason: `Concurrent edit (local v${localVer} vs remote v${remoteVer})`,
+      };
+    }
+    return { action: "keep_local", reason: "Local pending edit is newer" };
+  }
+
+  // Clean synced local record: apply remote if version is higher or UTC timestamp is strictly newer
+  if (remoteVer > localVer || remoteEpoch > localEpoch) {
+    return { action: "apply_remote", reason: "Remote is newer" };
+  }
+
+  return { action: "keep_local", reason: "Local is already up to date" };
 }

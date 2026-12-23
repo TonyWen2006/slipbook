@@ -56,7 +56,7 @@ const LocalAppContext = createContext<LocalAppContextValue>({
   ratesDate: "offline",
   syncing: false,
   lastSyncedAt: null,
-  triggerSync: async () => ({ pushed: 0, pulled: 0, extractedOffline: 0 }),
+  triggerSync: async () => ({ pushed: 0, pulled: 0, conflicts: 0, extractedOffline: 0 }),
   refreshRates: async () => {},
 });
 
@@ -92,6 +92,7 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
         : {
             pushed: 0,
             pulled: 0,
+            conflicts: 0,
             extractedOffline: await processOfflineExtractions(),
           };
       setLastSyncedAt(getLastSyncedAt());

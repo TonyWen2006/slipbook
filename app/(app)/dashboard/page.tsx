@@ -32,6 +32,7 @@ import { db } from "@/lib/db/dexie";
 import { seedSampleExpenses } from "@/lib/sample-data";
 import { convertAmount } from "@/lib/exchange-rates";
 import { computeBudgetForecast } from "@/lib/budget-forecast";
+import { computeMonthlyCloseSummary } from "@/lib/monthly-close";
 import { detectSubscriptions } from "@/lib/subscriptions";
 import {
   downloadIcsReminders,
@@ -74,9 +75,32 @@ export default function DashboardPage() {
 
   const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
   const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
+  const statementTxns = useLiveQuery(() => db.statement_txns.toArray(), []) ?? [];
+  const monthlyClosures = useLiveQuery(() => db.monthly_closures.toArray(), []) ?? [];
   const reports =
     useLiveQuery(() => db.reports.orderBy("created_at").reverse().toArray(), []) ??
     [];
+
+  const currentMonthKey = useMemo(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  }, []);
+
+  const currentClosure = useMemo(
+    () => monthlyClosures.find((c) => c.month === currentMonthKey) ?? null,
+    [monthlyClosures, currentMonthKey]
+  );
+
+  const monthlyClose = useMemo(
+    () =>
+      computeMonthlyCloseSummary({
+        month: currentMonthKey,
+        expenses: allExpenses,
+        statementTxns,
+        primaryCurrency,
+      }),
+    [currentMonthKey, allExpenses, statementTxns, primaryCurrency]
+  );
 
   const toPrimary = React.useCallback(
     (e: Expense, signed = true) => {
@@ -449,6 +473,55 @@ export default function DashboardPage() {
           </div>
         </div>
       </div>
+
+      {/* Monthly Close Hero Card — Core Positioning */}
+      <Card className="border-border bg-secondary/35 py-4 gap-2">
+        <CardContent className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                {lang === "en" ? "Monthly Close" : "本月月结进度"}
+              </span>
+              {currentClosure ? (
+                <Badge
+                  variant="outline"
+                  className="border-emerald-300 bg-emerald-50 text-emerald-700 text-[10px]"
+                >
+                  {lang === "en"
+                    ? `Closed · ${currentClosure.evidence_coverage_pct}% verified`
+                    : `已关账 · ${currentClosure.evidence_coverage_pct}% 有凭证`}
+                </Badge>
+              ) : (
+                <Badge variant="outline" className="text-[10px]">
+                  {lang === "en"
+                    ? `${monthlyClose.evidenceCoveragePct}% with proof`
+                    : `凭证覆盖率 ${monthlyClose.evidenceCoveragePct}%`}
+                </Badge>
+              )}
+            </div>
+            <p className="text-sm font-medium leading-snug">
+              {lang === "en"
+                ? `${monthlyClose.monthLabelEn}: ${monthlyClose.totalCount} ${monthlyClose.hasStatements ? "statement txns" : "expenses"}, ${monthlyClose.matchedCount} matched; ${monthlyClose.pendingCount} pending (${monthlyClose.missingReceiptCount} without receipts, ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}).`
+                : `${monthlyClose.monthLabelZh}：${monthlyClose.hasStatements ? "账单" : "记录"}共 ${monthlyClose.totalCount} 笔，已对上 ${monthlyClose.matchedCount} 笔；还有 ${monthlyClose.pendingCount} 笔待处理，其中 ${monthlyClose.missingReceiptCount} 笔缺少凭证，涉及 ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}。`}
+            </p>
+          </div>
+          <Button
+            asChild
+            size="sm"
+            className="h-8 rounded-lg text-xs shrink-0 self-start sm:self-center"
+          >
+            <Link href="/reconcile">
+              {currentClosure
+                ? lang === "en"
+                  ? "View Close Summary"
+                  : "查看月结快照"
+                : lang === "en"
+                  ? "Close This Month →"
+                  : "开始本月月结 →"}
+            </Link>
+          </Button>
+        </CardContent>
+      </Card>
 
       {/* Predictive Budget Forecast + Safe Daily Spend */}
       {totalForecast && (

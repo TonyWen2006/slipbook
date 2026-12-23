@@ -6,13 +6,41 @@ interface Bucket {
 
 const buckets = new Map<string, Bucket>();
 
+// Daily global quota guard (prevents unexpected API spend spikes on public deployments)
+let dailyCounterDate = new Date().toISOString().slice(0, 10);
+let dailyGlobalCount = 0;
+
+function getDailyCap(): number {
+  const raw = Number(process.env.DAILY_API_CALL_CAP || 500);
+  return Number.isFinite(raw) && raw > 0 ? raw : 500;
+}
+
 /**
- * Lightweight sliding-window per-IP rate limiter for public AI endpoints.
+ * Lightweight sliding-window per-IP rate limiter + daily global spend guard
+ * for public extraction/query endpoints.
  */
 export function checkRateLimit(
   request: Request,
   options: { keyPrefix: string; limit: number; windowMs: number }
 ): NextResponse | null {
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== dailyCounterDate) {
+    dailyCounterDate = today;
+    dailyGlobalCount = 0;
+  }
+
+  const dailyCap = getDailyCap();
+  if (dailyGlobalCount >= dailyCap) {
+    return NextResponse.json(
+      {
+        success: false,
+        error:
+          "Daily service quota reached. Please enter expenses manually or try again tomorrow.",
+      },
+      { status: 429, headers: { "Retry-After": "3600" } }
+    );
+  }
+
   const ip =
     request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
     request.headers.get("x-real-ip") ||
@@ -45,8 +73,8 @@ export function checkRateLimit(
 
   entry.timestamps.push(now);
   buckets.set(bucketKey, entry);
+  dailyGlobalCount++;
 
-  // Prevent unbounded memory growth on long-running instances
   if (buckets.size > 5000) {
     for (const [k, v] of buckets.entries()) {
       if (v.timestamps.every((ts) => ts <= cutoff)) {

@@ -9,7 +9,14 @@ import {
   merchantSimilarity,
   scoreReconciliationMatch,
 } from "@/lib/reconciliation";
-import { fromRemoteExpense, toRemoteExpense } from "@/lib/db/sync-mapper";
+import {
+  fromRemoteExpense,
+  resolveSyncMerge,
+  toRemoteExpense,
+} from "@/lib/db/sync-mapper";
+import { buildBackupManifest } from "@/lib/full-backup";
+import { verifyReceiptMath } from "@/lib/receipt-math";
+import { computeMonthlyCloseSummary } from "@/lib/monthly-close";
 import { applyRules } from "@/lib/rules-engine";
 import { detectSubscriptions } from "@/lib/subscriptions";
 import { signApiToken, verifyApiToken } from "@/lib/api-token";
@@ -323,5 +330,271 @@ describe("Two-Way Reconciliation (amount mismatch + ledger-only)", () => {
     expect(report.statementResults[0].amountDiff).toBe(1);
     expect(report.ledgerOnlyExpenses).toHaveLength(1);
     expect(report.ledgerOnlyExpenses[0].id).toBe("e-cash");
+  });
+
+  it("matches 10% service charge mismatch with explainable reason & detects 2-receipt combo match", () => {
+    const txns: StatementTxn[] = [
+      {
+        id: "t-svc",
+        ledger_id: "local-default",
+        account_id: "acc-credit",
+        txn_time: "2026-12-21",
+        merchant: "Ichiran Ramen",
+        amount: 110,
+        currency: "HKD",
+        direction: "out",
+        source: "bank_csv",
+        external_id: "ext-svc",
+        match_status: "unmatched",
+        import_batch_id: "b3",
+        created_at: "2026-12-21T00:00:00Z",
+      },
+      {
+        id: "t-combo",
+        ledger_id: "local-default",
+        account_id: "acc-credit",
+        txn_time: "2026-12-22",
+        merchant: "Mall Consolidated Charge",
+        amount: 80,
+        currency: "HKD",
+        direction: "out",
+        source: "bank_csv",
+        external_id: "ext-combo",
+        match_status: "unmatched",
+        import_batch_id: "b3",
+        created_at: "2026-12-22T00:00:00Z",
+      },
+    ];
+
+    const expenses: Expense[] = [
+      {
+        id: "e-ramen",
+        user_id: "local",
+        type: "expense",
+        account_id: "acc-credit",
+        merchant_name: "Ichiran Ramen",
+        transaction_date: "2026-12-21",
+        total_amount: 100,
+        currency: "HKD",
+        category: "food",
+        items: [],
+        notes: "",
+        tags: [],
+        receipt_image_path: null,
+        status: "confirmed",
+        sync_status: "local_only",
+        created_at: "2026-12-21T00:00:00Z",
+        updated_at: "2026-12-21T00:00:00Z",
+      },
+      {
+        id: "e-c1",
+        user_id: "local",
+        type: "expense",
+        account_id: "acc-credit",
+        merchant_name: "Coffee Shop A",
+        transaction_date: "2026-12-22",
+        total_amount: 32,
+        currency: "HKD",
+        category: "food",
+        items: [],
+        notes: "",
+        tags: [],
+        receipt_image_path: null,
+        status: "confirmed",
+        sync_status: "local_only",
+        created_at: "2026-12-22T00:00:00Z",
+        updated_at: "2026-12-22T00:00:00Z",
+      },
+      {
+        id: "e-c2",
+        user_id: "local",
+        type: "expense",
+        account_id: "acc-credit",
+        merchant_name: "Bakery B",
+        transaction_date: "2026-12-22",
+        total_amount: 48,
+        currency: "HKD",
+        category: "food",
+        items: [],
+        notes: "",
+        tags: [],
+        receipt_image_path: null,
+        status: "confirmed",
+        sync_status: "local_only",
+        created_at: "2026-12-22T00:00:00Z",
+        updated_at: "2026-12-22T00:00:00Z",
+      },
+    ];
+
+    const report = computeTwoWayReconciliation(txns, expenses);
+    const svc = report.statementResults.find((r) => r.txn.id === "t-svc")!;
+    expect(svc.bucket).toBe("amount_mismatch");
+    expect(svc.reasonEn).toContain("+10%");
+
+    const combo = report.statementResults.find((r) => r.txn.id === "t-combo")!;
+    expect(combo.bucket).toBe("pending_review");
+    expect(combo.comboExpenses).toHaveLength(2);
+  });
+});
+
+describe("Sync Soft-Delete (Tombstone) & Conflict Resolution", () => {
+  const baseExp: Expense = {
+    id: "sync-1",
+    user_id: "u1",
+    type: "expense",
+    account_id: "acc-octopus",
+    merchant_name: "Cafe",
+    transaction_date: "2026-12-20",
+    total_amount: 40,
+    currency: "HKD",
+    category: "food",
+    items: [],
+    notes: "",
+    tags: [],
+    receipt_image_path: null,
+    status: "confirmed",
+    sync_status: "synced",
+    version: 2,
+    created_at: "2026-12-20T08:00:00.000Z",
+    updated_at: "2026-12-20T08:00:00.123Z",
+  };
+
+  it("propagates remote tombstone deletion to clean local records", () => {
+    const decision = resolveSyncMerge(baseExp, { ...baseExp, version: 3 }, true);
+    expect(decision.action).toBe("delete_local");
+  });
+
+  it("flags conflict when remote deletes a record with unsynced local edits", () => {
+    const dirtyLocal: Expense = { ...baseExp, sync_status: "pending", total_amount: 45 };
+    const decision = resolveSyncMerge(dirtyLocal, { ...baseExp, version: 3 }, true);
+    expect(decision.action).toBe("conflict");
+  });
+
+  it("compares UTC epochs numerically (.123Z vs .123456+00:00) and flags concurrent edits", () => {
+    const dirtyLocal: Expense = {
+      ...baseExp,
+      sync_status: "pending",
+      total_amount: 42,
+      version: 2,
+      updated_at: "2026-12-20T08:00:00.500Z",
+    };
+    const remote: Expense = {
+      ...baseExp,
+      total_amount: 48,
+      version: 2,
+      updated_at: "2026-12-20T08:00:00.900000+00:00",
+    };
+    const decision = resolveSyncMerge(dirtyLocal, remote, false);
+    expect(decision.action).toBe("conflict");
+  });
+});
+
+describe("Receipt Math Self-Check, Full Backup Manifest & Monthly Close", () => {
+  it("flags receipt arithmetic discrepancy > 0.01", () => {
+    const mismatch = verifyReceiptMath({
+      total_amount: 108,
+      subtotal: 100,
+      discount: 0,
+      service_charge: 0,
+      tax: 0,
+      tip: 0,
+      items: [],
+      currency: "HKD",
+    });
+    expect(mismatch.checked).toBe(true);
+    expect(mismatch.valid).toBe(false);
+    expect(mismatch.diff).toBe(8);
+
+    const exact = verifyReceiptMath({
+      total_amount: 110,
+      subtotal: 100,
+      service_charge: 10,
+      items: [],
+      currency: "HKD",
+    });
+    expect(exact.valid).toBe(true);
+  });
+
+  it("builds deterministic SHA-256 manifest for full archive backup", async () => {
+    const { manifest } = await buildBackupManifest(
+      {
+        expenses: [],
+        accounts: [],
+        categories: [],
+        rules: [],
+        budgets: [],
+        statement_txns: [],
+        monthly_closures: [],
+        settings: { primaryCurrency: "HKD", lang: "zh" },
+      },
+      [
+        {
+          id: "img-1",
+          sha256: "abc123",
+          mime_type: "image/webp",
+          file: "images/img-1.webp",
+          created_at: "2026-12-23T00:00:00Z",
+        },
+      ]
+    );
+    expect(manifest.app).toBe("Slipbook");
+    expect(manifest.counts.images).toBe(1);
+    expect(manifest.data_sha256.length).toBeGreaterThanOrEqual(8);
+  });
+
+  it("computes Monthly Close evidence coverage accurately", () => {
+    const summary = computeMonthlyCloseSummary({
+      month: "2026-12",
+      primaryCurrency: "HKD",
+      expenses: [
+        {
+          id: "e1",
+          user_id: "local",
+          type: "expense",
+          account_id: "acc-octopus",
+          merchant_name: "7-Eleven",
+          transaction_date: "2026-12-10",
+          total_amount: 25,
+          currency: "HKD",
+          category: "food",
+          items: [],
+          notes: "",
+          tags: [],
+          receipt_image_path: null,
+          local_image_id: "img-1",
+          status: "confirmed",
+          sync_status: "local_only",
+          created_at: "",
+          updated_at: "",
+        },
+        {
+          id: "e2",
+          user_id: "local",
+          type: "expense",
+          account_id: "acc-cash",
+          merchant_name: "Taxi",
+          transaction_date: "2026-12-12",
+          total_amount: 75,
+          currency: "HKD",
+          category: "transport",
+          items: [],
+          notes: "",
+          tags: [],
+          receipt_image_path: null,
+          local_image_id: null,
+          status: "confirmed",
+          sync_status: "local_only",
+          created_at: "",
+          updated_at: "",
+        },
+      ],
+      statementTxns: [],
+    });
+
+    expect(summary.totalCount).toBe(2);
+    expect(summary.matchedCount).toBe(1);
+    expect(summary.missingReceiptCount).toBe(1);
+    expect(summary.missingReceiptAmount).toBe(75);
+    expect(summary.evidenceCoveragePct).toBe(50);
   });
 });

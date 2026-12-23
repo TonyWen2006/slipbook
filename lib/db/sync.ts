@@ -1,7 +1,11 @@
 "use client";
 
 import { db, getLocalImageBlob } from "@/lib/db/dexie";
-import { fromRemoteExpense, toRemoteExpense } from "@/lib/db/sync-mapper";
+import {
+  fromRemoteExpense,
+  resolveSyncMerge,
+  toRemoteExpense,
+} from "@/lib/db/sync-mapper";
 import { fetchAiEndpoint } from "@/lib/api-client";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import type { ReceiptExtractionResult } from "@/lib/types/expense";
@@ -13,6 +17,7 @@ const RECEIPT_BUCKET = "receipts";
 export interface SyncResult {
   pushed: number;
   pulled: number;
+  conflicts: number;
   extractedOffline: number;
   error?: string;
 }
@@ -80,10 +85,10 @@ export async function syncWithSupabase(): Promise<SyncResult> {
   const extractedOffline = await processOfflineExtractions();
 
   if (!isSupabaseConfigured()) {
-    return { pushed: 0, pulled: 0, extractedOffline };
+    return { pushed: 0, pulled: 0, conflicts: 0, extractedOffline };
   }
   if (typeof navigator !== "undefined" && !navigator.onLine) {
-    return { pushed: 0, pulled: 0, extractedOffline };
+    return { pushed: 0, pulled: 0, conflicts: 0, extractedOffline };
   }
 
   const supabase = createClient();
@@ -92,11 +97,12 @@ export async function syncWithSupabase(): Promise<SyncResult> {
   } = await supabase.auth.getUser();
 
   if (!user) {
-    return { pushed: 0, pulled: 0, extractedOffline };
+    return { pushed: 0, pulled: 0, conflicts: 0, extractedOffline };
   }
 
   let pushed = 0;
   let pulled = 0;
+  let conflicts = 0;
 
   try {
     // 1. Push local pending or local_only expenses
@@ -106,9 +112,13 @@ export async function syncWithSupabase(): Promise<SyncResult> {
 
     for (const exp of toPush) {
       if (exp.is_deleted) {
+        // Soft-delete tombstone so other devices pull the deletion instead of resurrecting it
         const { error: delErr } = await supabase
           .from("expenses")
-          .delete()
+          .update({
+            deleted_at: new Date().toISOString(),
+            version: (exp.version ?? 1) + 1,
+          })
           .eq("id", exp.id);
         if (!delErr) {
           if (exp.receipt_image_path) {
@@ -177,37 +187,48 @@ export async function syncWithSupabase(): Promise<SyncResult> {
 
     for (const row of remoteRows ?? []) {
       const remoteUpdated = String(row.updated_at ?? "");
-      if (remoteUpdated && (!maxServerUpdatedAt || remoteUpdated > maxServerUpdatedAt)) {
+      if (
+        remoteUpdated &&
+        (!maxServerUpdatedAt ||
+          Date.parse(remoteUpdated) > Date.parse(maxServerUpdatedAt))
+      ) {
         maxServerUpdatedAt = remoteUpdated;
       }
 
       const local = await db.expenses.get(String(row.id));
-      // Never overwrite pending local soft-delete or newer local version
-      if (local) {
-        if (local.is_deleted && local.sync_status === "pending") continue;
-        if (
-          local.sync_status === "pending" &&
-          (local.version ?? 1) >= Number(row.version ?? 1)
-        ) {
-          continue;
-        }
-        if (local.updated_at >= remoteUpdated) continue;
-      }
+      const remoteExp = fromRemoteExpense(row, local);
+      const remoteDeleted = Boolean(row.deleted_at);
+      const decision = resolveSyncMerge(local, remoteExp, remoteDeleted);
 
-      const merged = fromRemoteExpense(row, local);
-      await db.expenses.put(merged);
-      pulled++;
+      if (decision.action === "delete_local") {
+        await db.expenses.delete(String(row.id));
+        pulled++;
+      } else if (decision.action === "conflict" && local) {
+        await db.sync_conflicts.put({
+          id: `conflict-${local.id}`,
+          expense_id: local.id,
+          local_snapshot: local,
+          remote_snapshot: remoteExp,
+          reason: decision.reason,
+          detected_at: new Date().toISOString(),
+        });
+        conflicts++;
+      } else if (decision.action === "apply_remote") {
+        await db.expenses.put(remoteExp);
+        pulled++;
+      }
     }
 
     if (typeof window !== "undefined" && maxServerUpdatedAt) {
       localStorage.setItem(LAST_SYNCED_KEY, maxServerUpdatedAt);
     }
 
-    return { pushed, pulled, extractedOffline };
+    return { pushed, pulled, conflicts, extractedOffline };
   } catch (err) {
     return {
       pushed,
       pulled,
+      conflicts,
       extractedOffline,
       error: err instanceof Error ? err.message : "Sync failed",
     };

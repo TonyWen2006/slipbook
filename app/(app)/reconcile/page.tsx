@@ -9,6 +9,11 @@ import {
   Undo2,
   PlusCircle,
   Link2,
+  FileText,
+  Archive,
+  Lock,
+  Loader2,
+  Layers,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -31,17 +36,36 @@ import {
   parseBillCsv,
   type ParsedBillResult,
 } from "@/lib/bill-importer";
-import { computeTwoWayReconciliation } from "@/lib/reconciliation";
+import { fetchAiEndpoint } from "@/lib/api-client";
+import { compressReceiptImage } from "@/lib/image-compression";
+import { isPdfFile, renderPdfToImageFile } from "@/lib/pdf-to-image";
+import {
+  buildMonthlyClosureRecord,
+  computeMonthlyCloseSummary,
+} from "@/lib/monthly-close";
+import { exportReimbursementZip } from "@/lib/export-utils";
 import { applyRules } from "@/lib/rules-engine";
 import { db, localCreateExpense } from "@/lib/db/dexie";
 import { convertAmount } from "@/lib/exchange-rates";
-import { formatMoney, type StatementTxn } from "@/lib/types/expense";
+import {
+  formatMoney,
+  getTodayISO,
+  type ReceiptExtractionResult,
+  type StatementTxn,
+} from "@/lib/types/expense";
 import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
 export default function ReconcilePage() {
   const { lang } = useI18n();
   const { primaryCurrency, rates, userId, cloudSyncEnabled } = useLocalApp();
+
+  const defaultMonth = useMemo(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  }, []);
+
+  const [selectedMonth, setSelectedMonth] = useState(defaultMonth);
 
   const accounts =
     useLiveQuery(() => db.accounts.filter((a) => !a.archived).toArray(), []) ??
@@ -57,20 +81,50 @@ export default function ReconcilePage() {
       []
     ) ?? [];
   const rules = useLiveQuery(() => db.rules.toArray(), []) ?? [];
+  const monthlyClosures =
+    useLiveQuery(
+      () => db.monthly_closures.orderBy("month").reverse().toArray(),
+      []
+    ) ?? [];
 
-  const [targetAccountId, setTargetAccountId] = useState("acc-alipay");
+  const [targetAccountId, setTargetAccountId] = useState("acc-bank");
   const [parsedPreview, setParsedPreview] = useState<ParsedBillResult | null>(
     null
   );
+  const [parsingPdf, setParsingPdf] = useState(false);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [lastBatchId, setLastBatchId] = useState<string | null>(null);
+  const [exportingZip, setExportingZip] = useState(false);
 
-  const twoWay = useMemo(
-    () => computeTwoWayReconciliation(statementTxns, expenses),
-    [statementTxns, expenses]
+  const availableMonths = useMemo(() => {
+    const set = new Set<string>([defaultMonth]);
+    for (const e of expenses) {
+      if (e.transaction_date?.length >= 7) set.add(e.transaction_date.slice(0, 7));
+    }
+    for (const t of statementTxns) {
+      if (t.txn_time?.length >= 7) set.add(t.txn_time.slice(0, 7));
+    }
+    return Array.from(set).sort().reverse().slice(0, 12);
+  }, [defaultMonth, expenses, statementTxns]);
+
+  const summary = useMemo(
+    () =>
+      computeMonthlyCloseSummary({
+        month: selectedMonth,
+        expenses,
+        statementTxns,
+        primaryCurrency,
+      }),
+    [selectedMonth, expenses, statementTxns, primaryCurrency]
   );
-  const reconciliation = twoWay.statementResults;
-  const ledgerOnlyExpenses = twoWay.ledgerOnlyExpenses;
+
+  const closure = useMemo(
+    () => monthlyClosures.find((c) => c.month === selectedMonth) ?? null,
+    [monthlyClosures, selectedMonth]
+  );
+
+  const reconciliation = summary.report.statementResults;
+  const ledgerOnlyExpenses = summary.report.ledgerOnlyExpenses;
 
   const autoMatched = reconciliation.filter((r) => r.bucket === "auto_matched");
   const amountMismatches = reconciliation.filter(
@@ -87,24 +141,80 @@ export default function ReconcilePage() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    setImportNotice(null);
+
+    if (isPdfFile(file)) {
+      setParsingPdf(true);
+      try {
+        const rendered = await renderPdfToImageFile(file, { maxPages: 3 });
+        const compressed = await compressReceiptImage(rendered.file, {
+          maxWidth: 1280,
+          maxHeight: 2400,
+          quality: 0.8,
+        });
+        const res = await fetchAiEndpoint("/api/receipts/extract", {
+          imageBase64: compressed.dataUrl,
+          locale: lang,
+        });
+        const json = await res.json();
+        if (!res.ok || !json.success) {
+          throw new Error(
+            lang === "en"
+              ? "Could not extract transactions from this PDF. Try a clearer eStatement or CSV."
+              : "未能从该 PDF 中提取出交易流水，请换一份更清晰的电子账单或使用 CSV。"
+          );
+        }
+        const extracted: ReceiptExtractionResult[] = json.data?.expenses ?? [];
+        const rows = extracted
+          .filter((r) => r.total_amount > 0)
+          .map((r, i) => ({
+            txn_time: r.date || getTodayISO(),
+            merchant: r.merchant_name || "PDF Statement Item",
+            amount: r.total_amount,
+            currency: r.currency || primaryCurrency,
+            direction: (r.is_refund ? "in" : "out") as "out" | "in",
+            source: "bank_csv" as const,
+            external_id: `pdf-${file.name}-${r.date || "na"}-${r.total_amount}-${i}`,
+            match_status: "unmatched" as const,
+            raw_note: `PDF (${rendered.renderedPages}p)`,
+          }));
+        setParsedPreview({
+          source: "bank_csv",
+          rows,
+          skippedCount: Math.max(0, extracted.length - rows.length),
+        });
+        setTargetAccountId("acc-bank");
+      } catch (err) {
+        setImportNotice(
+          err instanceof Error
+            ? err.message
+            : lang === "en"
+              ? "PDF parse failed."
+              : "PDF 解析失败。"
+        );
+      } finally {
+        setParsingPdf(false);
+      }
+      return;
+    }
 
     const buffer = await file.arrayBuffer();
     const text = decodeBillBuffer(buffer);
     const parsed = parseBillCsv(text, primaryCurrency);
     setParsedPreview(parsed);
-    setImportNotice(null);
 
     if (parsed.source === "alipay") setTargetAccountId("acc-alipay");
     if (parsed.source === "wechat") setTargetAccountId("acc-wechat");
   };
 
-  const handleConfirmImport = async (mode: "reconcile_pool" | "direct_expenses") => {
+  const handleConfirmImport = async (
+    mode: "reconcile_pool" | "direct_expenses"
+  ) => {
     if (!parsedPreview || parsedPreview.rows.length === 0) return;
 
     const batchId = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    // Deduplicate against existing external_id
     const existingIds = new Set(statementTxns.map((t) => t.external_id));
     const freshRows = parsedPreview.rows.filter(
       (r) => !existingIds.has(r.external_id)
@@ -159,7 +269,8 @@ export default function ReconcilePage() {
             transaction_date: txn.txn_time,
             total_amount: txn.amount,
             currency: txn.currency,
-            fx_rate: txn.amount > 0 ? Number((baseAmt / txn.amount).toFixed(6)) : 1,
+            fx_rate:
+              txn.amount > 0 ? Number((baseAmt / txn.amount).toFixed(6)) : 1,
             base_amount: baseAmt,
             category: applied.category,
             subcategory_id: applied.subcategory_id,
@@ -196,33 +307,74 @@ export default function ReconcilePage() {
       .where("import_batch_id")
       .equals(lastBatchId)
       .delete();
-    await db.expenses
-      .where("import_batch_id")
-      .equals(lastBatchId)
-      .delete();
+    await db.expenses.where("import_batch_id").equals(lastBatchId).delete();
     setLastBatchId(null);
     setImportNotice(
-      lang === "en" ? "Last import batch undone." : "已整批撤销上次导入！"
+      lang === "en" ? "Last import batch undone." : "已撤销上一次导入批次。"
     );
   };
 
-  const handleConfirmMatch = async (txnId: string, expenseId: string, score: number) => {
+  const handleLinkMatch = async (
+    txnId: string,
+    expenseIds: string[],
+    score: number,
+    reason?: string
+  ) => {
     await db.statement_txns.update(txnId, {
-      matched_expense_id: expenseId,
+      matched_expense_id: expenseIds[0],
+      matched_expense_ids: expenseIds,
+      match_reason: reason,
       match_score: score,
       match_status: "matched",
     });
-    await db.expenses.update(expenseId, { match_status: "matched" });
+    for (const eid of expenseIds) {
+      await db.expenses.update(eid, { match_status: "matched" });
+    }
   };
 
-  const handleCreateFromMissing = async (txn: StatementTxn) => {
+  const handleResolveMismatch = async (
+    txn: StatementTxn,
+    expenseId: string,
+    useStatementAmount: boolean,
+    score: number,
+    reason?: string
+  ) => {
+    if (useStatementAmount) {
+      const baseAmt = convertAmount(
+        txn.amount,
+        txn.currency,
+        primaryCurrency,
+        rates
+      );
+      await db.expenses.update(expenseId, {
+        total_amount: txn.amount,
+        base_amount: baseAmt,
+        match_status: "matched",
+        updated_at: new Date().toISOString(),
+      });
+    } else {
+      await db.expenses.update(expenseId, { match_status: "matched" });
+    }
+    await db.statement_txns.update(txn.id, {
+      matched_expense_id: expenseId,
+      match_reason: reason,
+      match_score: score,
+      match_status: "matched",
+    });
+  };
+
+  const handleIgnoreLedgerOnly = async (expenseId: string) => {
+    await db.expenses.update(expenseId, { match_status: "ignored" });
+  };
+
+  const handleLogMissingTxn = async (txn: StatementTxn) => {
     const applied = applyRules(
       {
         merchant_name: txn.merchant,
         total_amount: txn.amount,
         account_id: txn.account_id,
         category: "other",
-        tags: ["no-receipt", txn.source],
+        tags: [txn.source, "missing-receipt"],
       },
       rules
     );
@@ -245,39 +397,145 @@ export default function ReconcilePage() {
         category: applied.category,
         subcategory_id: applied.subcategory_id,
         items: [],
-        notes: txn.raw_note || (lang === "en" ? "Backfilled from statement" : "由对账流水一键补录"),
+        notes: txn.raw_note || "",
         tags: applied.tags,
         match_status: "matched",
         status: "confirmed",
       },
       { userId, cloudSyncEnabled }
     );
-    await handleConfirmMatch(txn.id, exp.id, 100);
+    await db.statement_txns.update(txn.id, {
+      matched_expense_id: exp.id,
+      match_score: 100,
+      match_status: "matched",
+    });
+  };
+
+  const handleCloseMonth = async () => {
+    const rec = buildMonthlyClosureRecord(summary);
+    await db.monthly_closures.put(rec);
+  };
+
+  const handleExportMonthPack = async () => {
+    const monthExps = expenses.filter((e) =>
+      (e.transaction_date || "").startsWith(selectedMonth)
+    );
+    if (monthExps.length === 0) return;
+    setExportingZip(true);
+    try {
+      await exportReimbursementZip(monthExps, selectedMonth);
+    } finally {
+      setExportingZip(false);
+    }
   };
 
   return (
     <div className="space-y-6">
-      <div className="space-y-1">
-        <h1 className="text-2xl font-semibold tracking-tight">
-          {lang === "en" ? "Bill Import & Reconciliation" : "账单导入与流水对账"}
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          {lang === "en"
-            ? "Import Alipay (GBK CSV), WeChat Pay CSV, or Bank CSV — auto-match receipts and spot missing ones."
-            : "支持支付宝（自动解 GBK）、微信支付与银行 CSV 流水导入，自动匹配小票并找出“花了钱但没留票”的缺口。"}
-        </p>
+      {/* Header + Month Picker */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-semibold tracking-tight">
+            {lang === "en"
+              ? "Monthly Close & Reconciliation"
+              : "月结与对账中心"}
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            {lang === "en"
+              ? "Import statements (CSV or PDF), resolve only exceptions, and close the month with a verified evidence snapshot."
+              : "三步完成月结：导入账单（支持 CSV / PDF）→ 只处理异常与缺票 → 确认关账保存当月凭证快照。"}
+          </p>
+        </div>
+
+        <Select value={selectedMonth} onValueChange={setSelectedMonth}>
+          <SelectTrigger className="w-36 h-9 font-mono text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {availableMonths.map((m) => (
+              <SelectItem key={m} value={m} className="font-mono text-xs">
+                {m}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
 
-      {/* Importer Card */}
+      {/* One-Sentence Monthly Close Status Banner */}
+      <Card className="border-border bg-secondary/40 py-4 gap-2">
+        <CardContent className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold">
+                {lang === "en"
+                  ? `${summary.monthLabelEn} Evidence Status`
+                  : `${summary.monthLabelZh} 账单凭证状态`}
+              </span>
+              {closure ? (
+                <Badge
+                  variant="outline"
+                  className="border-emerald-300 bg-emerald-50 text-emerald-700 text-[10px]"
+                >
+                  {lang === "en" ? "Closed" : "已关账"}
+                </Badge>
+              ) : (
+                <Badge variant="outline" className="text-[10px]">
+                  {lang === "en" ? "Open" : "待关账"}
+                </Badge>
+              )}
+            </div>
+            <p className="text-sm">
+              {lang === "en"
+                ? `${summary.totalCount} total, ${summary.matchedCount} matched (${summary.evidenceCoveragePct}%); ${summary.pendingCount} pending, including ${summary.missingReceiptCount} missing receipts (${formatMoney(summary.missingReceiptAmount, primaryCurrency)}).`
+                : `共 ${summary.totalCount} 笔，已对上 ${summary.matchedCount} 笔（覆盖率 ${summary.evidenceCoveragePct}%）；还有 ${summary.pendingCount} 笔待处理，其中 ${summary.missingReceiptCount} 笔缺少凭证，涉及 ${formatMoney(summary.missingReceiptAmount, primaryCurrency)}。`}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={exportingZip}
+              onClick={() => void handleExportMonthPack()}
+              className="h-8 gap-1.5 text-xs"
+            >
+              {exportingZip ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Archive className="h-3.5 w-3.5" />
+              )}
+              {lang === "en" ? "Month Receipt ZIP" : "导出本月凭证包"}
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => void handleCloseMonth()}
+              className="h-8 gap-1.5 text-xs"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              {closure
+                ? lang === "en"
+                  ? "Update Close Snapshot"
+                  : "更新关账快照"
+                : lang === "en"
+                  ? "Confirm Close Month"
+                  : "确认本月关账"}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Step 1: Unified CSV + PDF Statement Upload */}
       <Card className="border-border shadow-none">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">
-            {lang === "en" ? "1. Import Statement CSV" : "第一步：导入平台账单 CSV"}
+        <CardHeader>
+          <CardTitle className="text-base flex items-center gap-2">
+            <FileText className="h-4 w-4" />
+            {lang === "en"
+              ? "Step 1 · Import Statement (CSV or PDF eStatement)"
+              : "第 1 步 · 导入本月账单（支持 CSV 与银行 PDF 电子账单）"}
           </CardTitle>
           <CardDescription>
             {lang === "en"
-              ? "Auto-detects GBK/UTF-8, skips preamble notes, and deduplicates by transaction ID."
-              : "自动识别编码、跳过前置说明行与“不计收支”行，按交易单号自动去重，支持整批撤销。"}
+              ? "Supports Alipay/WeChat CSV (GBK/UTF-8) and bank PDF eStatements. Duplicate rows are skipped automatically."
+              : "支持支付宝/微信 CSV（自动处理 GBK 乱码）以及香港银行 PDF 电子月结单，重复流水自动去重。"}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -287,22 +545,33 @@ export default function ReconcilePage() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {accounts.map((a) => (
-                  <SelectItem key={a.id} value={a.id}>
-                    {a.name}
+                {accounts.map((acc) => (
+                  <SelectItem key={acc.id} value={acc.id}>
+                    {acc.name}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
 
-            <label className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md bg-primary px-4 text-xs font-medium text-primary-foreground hover:bg-primary/90">
-              <Upload className="h-3.5 w-3.5" />
-              {lang === "en" ? "Choose CSV File" : "选择账单 CSV 文件"}
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:opacity-90">
+              {parsingPdf ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" />
+              )}
+              {parsingPdf
+                ? lang === "en"
+                  ? "Reading PDF eStatement..."
+                  : "正在解析 PDF 账单..."
+                : lang === "en"
+                  ? "Choose CSV or PDF"
+                  : "选择 CSV 或 PDF 账单"}
               <input
                 type="file"
-                accept=".csv,text/csv"
+                accept=".csv,.txt,.pdf,application/pdf"
                 onChange={handleFileUpload}
                 className="hidden"
+                disabled={parsingPdf}
               />
             </label>
 
@@ -310,62 +579,70 @@ export default function ReconcilePage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => void handleUndoLastBatch()}
-                className="h-9 gap-1.5 text-xs"
+                onClick={handleUndoLastBatch}
+                className="h-8 gap-1.5 text-xs"
               >
                 <Undo2 className="h-3.5 w-3.5" />
-                {lang === "en" ? "Undo Last Import" : "整批撤销上次导入"}
+                {lang === "en" ? "Undo Last Import" : "撤销上次导入"}
               </Button>
             )}
           </div>
 
           {importNotice && (
-            <p className="text-xs font-medium text-emerald-700">{importNotice}</p>
+            <p className="rounded-lg bg-secondary px-3 py-2 text-xs font-medium">
+              {importNotice}
+            </p>
           )}
 
           {parsedPreview && (
-            <div className="space-y-3 rounded-lg border border-border bg-secondary/30 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-semibold">
-                  {lang === "en"
-                    ? `Detected: ${parsedPreview.source.toUpperCase()} · ${parsedPreview.rows.length} valid rows (${parsedPreview.skippedCount} skipped)`
-                    : `已识别来源：${parsedPreview.source.toUpperCase()} · 共 ${parsedPreview.rows.length} 条有效流水（跳过 ${parsedPreview.skippedCount} 条说明/无效行）`}
-                </span>
+            <div className="space-y-3 rounded-xl border border-border p-4 bg-secondary/30">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Badge variant="outline" className="uppercase text-[10px]">
+                    {parsedPreview.source}
+                  </Badge>
+                  <span className="text-sm font-medium">
+                    {lang === "en"
+                      ? `Parsed ${parsedPreview.rows.length} rows (skipped ${parsedPreview.skippedCount})`
+                      : `解析出 ${parsedPreview.rows.length} 条有效流水（跳过 ${parsedPreview.skippedCount} 条无效行）`}
+                  </span>
+                </div>
                 <div className="flex gap-2">
                   <Button
                     size="sm"
+                    variant="outline"
                     onClick={() => void handleConfirmImport("reconcile_pool")}
                     className="h-8 text-xs"
                   >
                     {lang === "en"
-                      ? "Import to Reconcile Pool"
-                      : "导入对账池（推荐）"}
+                      ? "Import for Matching"
+                      : "仅导入对账池"}
                   </Button>
                   <Button
                     size="sm"
-                    variant="outline"
                     onClick={() => void handleConfirmImport("direct_expenses")}
                     className="h-8 text-xs"
                   >
-                    {lang === "en" ? "Import as Expenses" : "直接入账"}
+                    {lang === "en"
+                      ? "Import & Log Directly"
+                      : "导入并直接入账"}
                   </Button>
                 </div>
               </div>
 
-              <div className="max-h-44 overflow-y-auto divide-y divide-border rounded border border-border bg-background text-xs">
-                {parsedPreview.rows.slice(0, 15).map((r, i) => (
+              <div className="max-h-44 overflow-y-auto divide-y divide-border rounded-lg border border-border bg-card text-xs">
+                {parsedPreview.rows.slice(0, 8).map((r) => (
                   <div
-                    key={i}
-                    className="flex items-center justify-between px-3 py-1.5"
+                    key={r.external_id}
+                    className="flex items-center justify-between px-3 py-2"
                   >
-                    <span className="truncate">
-                      <span className="font-mono text-muted-foreground mr-2">
+                    <div className="min-w-0">
+                      <p className="font-medium truncate">{r.merchant}</p>
+                      <p className="font-mono text-[11px] text-muted-foreground">
                         {r.txn_time}
-                      </span>
-                      {r.merchant}
-                    </span>
+                      </p>
+                    </div>
                     <span className="font-mono font-medium shrink-0">
-                      {r.direction === "in" ? "+" : "-"}
                       {formatMoney(r.amount, r.currency)}
                     </span>
                   </div>
@@ -376,94 +653,105 @@ export default function ReconcilePage() {
         </CardContent>
       </Card>
 
-      {/* Two-Way Reconciliation Summary KPIs */}
+      {/* Step 2: 4-KPI Summary */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <Card className="py-3 gap-0.5 border-t-2 border-t-emerald-500">
-          <CardHeader className="pb-0">
-            <CardTitle className="text-xs text-muted-foreground">
-              {lang === "en" ? "Matched" : "已对齐"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="font-mono text-xl font-bold text-emerald-600">
-            {autoMatched.length}
+        <Card className="border-border shadow-none">
+          <CardContent className="py-4">
+            <p className="text-xs text-muted-foreground">
+              {lang === "en" ? "Matched" : "已对上"}
+            </p>
+            <p className="text-2xl font-semibold font-mono text-emerald-600">
+              {autoMatched.length}
+            </p>
           </CardContent>
         </Card>
-        <Card className="py-3 gap-0.5 border-t-2 border-t-amber-500">
-          <CardHeader className="pb-0">
-            <CardTitle className="text-xs text-muted-foreground">
-              {lang === "en" ? "Amount Diff" : "金额有差异"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="font-mono text-xl font-bold text-amber-600">
-            {amountMismatches.length + pendingReview.length}
+        <Card className="border-border shadow-none">
+          <CardContent className="py-4">
+            <p className="text-xs text-muted-foreground">
+              {lang === "en" ? "Amount Mismatch" : "金额有差异"}
+            </p>
+            <p className="text-2xl font-semibold font-mono text-orange-600">
+              {amountMismatches.length}
+            </p>
           </CardContent>
         </Card>
-        <Card className="py-3 gap-0.5 border-t-2 border-t-red-500">
-          <CardHeader className="pb-0">
-            <CardTitle className="text-xs text-muted-foreground">
-              {lang === "en" ? "Statement Only" : "账单有、账本无"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="font-mono text-xl font-bold text-red-600">
-            {missingReceipts.length}
+        <Card className="border-border shadow-none">
+          <CardContent className="py-4">
+            <p className="text-xs text-muted-foreground">
+              {lang === "en" ? "Missing Receipt" : "缺小票（仅账单有）"}
+            </p>
+            <p className="text-2xl font-semibold font-mono text-rose-600">
+              {missingReceipts.length}
+            </p>
           </CardContent>
         </Card>
-        <Card className="py-3 gap-0.5 border-t-2 border-t-indigo-500">
-          <CardHeader className="pb-0">
-            <CardTitle className="text-xs text-muted-foreground">
-              {lang === "en" ? "Ledger Only" : "账本有、账单无"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="font-mono text-xl font-bold text-indigo-600">
-            {ledgerOnlyExpenses.length}
+        <Card className="border-border shadow-none">
+          <CardContent className="py-4">
+            <p className="text-xs text-muted-foreground">
+              {lang === "en" ? "Ledger Only" : "仅账本有（现金/未入账）"}
+            </p>
+            <p className="text-2xl font-semibold font-mono text-sky-600">
+              {ledgerOnlyExpenses.length}
+            </p>
           </CardContent>
         </Card>
       </div>
 
-      {/* Amount Mismatches */}
+      {/* Amount Mismatches with Explainable Reasons */}
       {amountMismatches.length > 0 && (
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm flex items-center gap-1.5">
-              <AlertCircle className="h-4 w-4 text-amber-500" />
+        <Card className="border-orange-300 shadow-none">
+          <CardHeader>
+            <CardTitle className="text-base text-orange-700 flex items-center gap-2">
+              <AlertCircle className="h-4 w-4" />
               {lang === "en"
-                ? "Amount Mismatch (Tip / FX / Discount)"
-                : "两边都有但金额有差异（小费 / 汇率 / 折扣）"}
+                ? `Amount Differences (${amountMismatches.length})`
+                : `金额差异待确认（${amountMismatches.length}）`}
             </CardTitle>
+            <CardDescription>
+              {lang === "en"
+                ? "Merchant and date align, but the total differs. Choose which amount to keep."
+                : "商户与日期一致但金额不同，已标出差异原因，请选择以哪方金额为准。"}
+            </CardDescription>
           </CardHeader>
-          <CardContent className="divide-y divide-border p-0">
+          <CardContent className="divide-y divide-border">
             {amountMismatches.map((item) => (
               <div
                 key={item.txn.id}
-                className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs"
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 py-3 text-sm"
               >
-                <div className="space-y-0.5">
-                  <p className="font-medium">
-                    {item.txn.merchant} ·{" "}
-                    <span className="font-mono">
-                      {lang === "en" ? "Statement" : "账单"} {formatMoney(item.txn.amount, item.txn.currency)}
-                    </span>{" "}
-                    vs{" "}
-                    <span className="font-mono">
-                      {lang === "en" ? "Receipt" : "小票"}{" "}
-                      {item.bestExpense
-                        ? formatMoney(item.bestExpense.total_amount, item.bestExpense.currency)
-                        : "-"}
-                    </span>
+                <div>
+                  <p className="font-medium">{item.txn.merchant}</p>
+                  <p className="text-xs text-muted-foreground font-mono">
+                    {lang === "en" ? "Statement" : "账单"}:{" "}
+                    {formatMoney(item.txn.amount, item.txn.currency)} ·{" "}
+                    {lang === "en" ? "Receipt" : "小票"}:{" "}
+                    {item.bestExpense
+                      ? formatMoney(
+                          item.bestExpense.total_amount,
+                          item.bestExpense.currency
+                        )
+                      : "-"}
                   </p>
+                  {(item.reasonZh || item.reasonEn) && (
+                    <p className="text-xs text-orange-700 mt-0.5">
+                      {lang === "en" ? item.reasonEn : item.reasonZh}
+                    </p>
+                  )}
                 </div>
                 {item.bestExpense && (
-                  <div className="flex gap-1.5">
+                  <div className="flex gap-1.5 shrink-0">
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={async () => {
-                        await db.expenses.update(item.bestExpense!.id, {
-                          total_amount: item.txn.amount,
-                          match_status: "matched",
-                        });
-                        await handleConfirmMatch(item.txn.id, item.bestExpense!.id, item.score);
-                      }}
+                      onClick={() =>
+                        void handleResolveMismatch(
+                          item.txn,
+                          item.bestExpense!.id,
+                          true,
+                          item.score,
+                          lang === "en" ? item.reasonEn : item.reasonZh
+                        )
+                      }
                       className="h-7 text-xs"
                     >
                       {lang === "en" ? "Use Statement" : "以账单为准"}
@@ -472,11 +760,17 @@ export default function ReconcilePage() {
                       size="sm"
                       variant="ghost"
                       onClick={() =>
-                        void handleConfirmMatch(item.txn.id, item.bestExpense!.id, item.score)
+                        void handleResolveMismatch(
+                          item.txn,
+                          item.bestExpense!.id,
+                          false,
+                          item.score,
+                          lang === "en" ? item.reasonEn : item.reasonZh
+                        )
                       }
                       className="h-7 text-xs"
                     >
-                      {lang === "en" ? "Keep Receipt" : "保留小票"}
+                      {lang === "en" ? "Keep Receipt" : "保留小票金额"}
                     </Button>
                   </div>
                 )}
@@ -486,155 +780,202 @@ export default function ReconcilePage() {
         </Card>
       )}
 
-      {/* Reverse Gap: Ledger Only */}
-      {ledgerOnlyExpenses.length > 0 && (
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm flex items-center gap-1.5">
-              <AlertCircle className="h-4 w-4 text-indigo-500" />
-              {lang === "en"
-                ? "In Ledger Only (Cash / Other Card / Duplicate?)"
-                : "账本有、账单无（可能是现金 / 另一张卡 / 重复记账）"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="divide-y divide-border p-0">
-            {ledgerOnlyExpenses.map((e) => (
-              <div
-                key={e.id}
-                className="flex items-center justify-between gap-3 px-5 py-3 text-xs"
-              >
-                <div className="min-w-0">
-                  <p className="font-medium truncate">{e.merchant_name}</p>
-                  <p className="font-mono text-muted-foreground">
-                    {e.transaction_date}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="font-mono font-semibold">
-                    {formatMoney(e.total_amount, e.currency)}
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      void db.expenses.update(e.id, { match_status: "ignored" })
-                    }
-                    className="h-7 text-xs"
-                  >
-                    {lang === "en" ? "Mark Checked" : "已核对"}
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Pending Confirmations */}
+      {/* Pending Review & Many-to-One Combo Matches */}
       {pendingReview.length > 0 && (
-        <Card className="border-border shadow-none">
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm flex items-center gap-1.5">
-              <Link2 className="h-4 w-4 text-amber-500" />
-              {lang === "en" ? "Suggested Matches (55–79 pts)" : "疑似匹配（一键确认）"}
+        <Card className="border-amber-300 shadow-none">
+          <CardHeader>
+            <CardTitle className="text-base text-amber-800 flex items-center gap-2">
+              <Layers className="h-4 w-4" />
+              {lang === "en"
+                ? `Suggested & Combo Matches (${pendingReview.length})`
+                : `待确认与组合匹配（${pendingReview.length}）`}
             </CardTitle>
           </CardHeader>
-          <CardContent className="divide-y divide-border p-0">
-            {pendingReview.map((item) => (
-              <div
-                key={item.txn.id}
-                className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs"
-              >
-                <div className="space-y-0.5">
-                  <p className="font-medium">
-                    {item.txn.merchant} ·{" "}
-                    <span className="font-mono">
-                      {formatMoney(item.txn.amount, item.txn.currency)}
-                    </span>{" "}
-                    <Badge variant="outline" className="ml-1 text-[10px]">
-                      {item.score} pts
-                    </Badge>
-                  </p>
-                  {item.bestExpense && (
-                    <p className="text-muted-foreground">
-                      ↔ {item.bestExpense.merchant_name} ({item.bestExpense.transaction_date},{" "}
-                      {formatMoney(item.bestExpense.total_amount, item.bestExpense.currency)})
-                    </p>
-                  )}
-                </div>
-                {item.bestExpense && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      void handleConfirmMatch(
-                        item.txn.id,
-                        item.bestExpense!.id,
-                        item.score
-                      )
-                    }
-                    className="h-7 gap-1 text-xs"
-                  >
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                    {lang === "en" ? "Confirm" : "确认关联"}
-                  </Button>
-                )}
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Missing Receipt Gap List */}
-      <Card className="border-border shadow-none">
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm flex items-center gap-1.5">
-            <AlertCircle className="h-4 w-4 text-red-500" />
-            {lang === "en"
-              ? "Missing-Receipt Gap Report"
-              : "缺票报告（有流水但账本未记录/未留票）"}
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="p-0">
-          {missingReceipts.length === 0 ? (
-            <p className="py-10 text-center text-xs text-muted-foreground">
-              {lang === "en"
-                ? "All imported expenses are reconciled — zero missing receipts!"
-                : "暂无缺票缺口！导入支付宝/微信 CSV 流水后即可自动比对。"}
-            </p>
-          ) : (
-            <div className="divide-y divide-border">
-              {missingReceipts.map(({ txn }) => (
+          <CardContent className="divide-y divide-border">
+            {pendingReview.map((item) => {
+              const targetIds = item.comboExpenses?.length
+                ? item.comboExpenses.map((e) => e.id)
+                : item.bestExpense
+                  ? [item.bestExpense.id]
+                  : [];
+              return (
                 <div
-                  key={txn.id}
-                  className="flex items-center justify-between gap-3 px-5 py-3 text-xs"
+                  key={item.txn.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 py-3 text-sm"
                 >
-                  <div className="min-w-0">
-                    <p className="font-medium truncate">{txn.merchant}</p>
-                    <p className="font-mono text-muted-foreground">
-                      {txn.txn_time} · {txn.source}
+                  <div className="space-y-0.5">
+                    <p className="font-medium">
+                      {item.txn.merchant} ·{" "}
+                      <span className="font-mono">
+                        {formatMoney(item.txn.amount, item.txn.currency)}
+                      </span>
                     </p>
+                    <p className="text-xs text-amber-800">
+                      {lang === "en" ? item.reasonEn : item.reasonZh}
+                    </p>
+                    {item.comboExpenses?.length ? (
+                      <p className="text-xs text-muted-foreground font-mono">
+                        {item.comboExpenses
+                          .map(
+                            (e) =>
+                              `${e.merchant_name} (${formatMoney(e.total_amount, e.currency)})`
+                          )
+                          .join(" + ")}
+                      </p>
+                    ) : (
+                      item.bestExpense && (
+                        <p className="text-xs text-muted-foreground">
+                          → {item.bestExpense.merchant_name} (
+                          {item.bestExpense.transaction_date})
+                        </p>
+                      )
+                    )}
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-mono font-semibold">
-                      {formatMoney(txn.amount, txn.currency)}
-                    </span>
+                  {targetIds.length > 0 && (
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => void handleCreateFromMissing(txn)}
-                      className="h-7 gap-1 text-xs"
+                      onClick={() =>
+                        void handleLinkMatch(
+                          item.txn.id,
+                          targetIds,
+                          item.score,
+                          lang === "en" ? item.reasonEn : item.reasonZh
+                        )
+                      }
+                      className="h-8 gap-1 text-xs shrink-0"
                     >
-                      <PlusCircle className="h-3.5 w-3.5" />
-                      {lang === "en" ? "Backfill" : "一键补录"}
+                      <Link2 className="h-3.5 w-3.5" />
+                      {item.comboExpenses?.length
+                        ? lang === "en"
+                          ? "Confirm Combo Match"
+                          : "确认组合匹配"
+                        : lang === "en"
+                          ? "Confirm Match"
+                          : "确认关联"}
                     </Button>
-                  </div>
+                  )}
                 </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
+              );
+            })}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Missing Receipts */}
+      {missingReceipts.length > 0 && (
+        <Card className="border-rose-200 shadow-none">
+          <CardHeader>
+            <CardTitle className="text-base text-rose-700 flex items-center gap-2">
+              <AlertCircle className="h-4 w-4" />
+              {lang === "en"
+                ? `Missing Receipts (${missingReceipts.length})`
+                : `缺票流水（${missingReceipts.length} 笔未找到对应小票）`}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="divide-y divide-border">
+            {missingReceipts.slice(0, 30).map((item) => (
+              <div
+                key={item.txn.id}
+                className="flex items-center justify-between gap-3 py-2.5 text-sm"
+              >
+                <div className="min-w-0">
+                  <p className="font-medium truncate">{item.txn.merchant}</p>
+                  <p className="font-mono text-xs text-muted-foreground">
+                    {item.txn.txn_time} ·{" "}
+                    {formatMoney(item.txn.amount, item.txn.currency)}
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleLogMissingTxn(item.txn)}
+                  className="h-7 gap-1 text-xs shrink-0"
+                >
+                  <PlusCircle className="h-3.5 w-3.5" />
+                  {lang === "en" ? "Log Expense" : "补录"}
+                </Button>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Ledger-Only Expenses */}
+      {ledgerOnlyExpenses.length > 0 && (
+        <Card className="border-sky-200 shadow-none">
+          <CardHeader>
+            <CardTitle className="text-base text-sky-800 flex items-center gap-2">
+              <AlertCircle className="h-4 w-4" />
+              {lang === "en"
+                ? `Ledger-Only Expenses (${ledgerOnlyExpenses.length})`
+                : `仅账本有、账单未出现（${ledgerOnlyExpenses.length} 笔）`}
+            </CardTitle>
+            <CardDescription>
+              {lang === "en"
+                ? "Likely cash payments, another card, or pending settlement."
+                : "通常是现金支付、另一张卡扣款，或银行尚未入账。"}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="divide-y divide-border">
+            {ledgerOnlyExpenses.slice(0, 20).map((exp) => (
+              <div
+                key={exp.id}
+                className="flex items-center justify-between gap-3 py-2.5 text-sm"
+              >
+                <div className="min-w-0">
+                  <p className="font-medium truncate">{exp.merchant_name}</p>
+                  <p className="font-mono text-xs text-muted-foreground">
+                    {exp.transaction_date} ·{" "}
+                    {formatMoney(exp.total_amount, exp.currency)}
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => void handleIgnoreLedgerOnly(exp.id)}
+                  className="h-7 text-xs shrink-0 text-muted-foreground"
+                >
+                  {lang === "en" ? "Mark Checked" : "标记已核对"}
+                </Button>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Closed Month History */}
+      {monthlyClosures.length > 0 && (
+        <Card className="border-border shadow-none">
+          <CardHeader>
+            <CardTitle className="text-base flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+              {lang === "en" ? "Closed Month Snapshots" : "已关账月份归档"}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="divide-y divide-border text-xs">
+            {monthlyClosures.map((c) => (
+              <div
+                key={c.month}
+                className="flex flex-wrap items-center justify-between gap-2 py-2.5"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="font-mono font-semibold">{c.month}</span>
+                  <Badge variant="outline" className="text-[10px]">
+                    {c.evidence_coverage_pct}%{" "}
+                    {lang === "en" ? "verified" : "有凭证"}
+                  </Badge>
+                </div>
+                <span className="text-muted-foreground font-mono">
+                  {c.matched_count}/{c.total_count} ·{" "}
+                  {lang === "en" ? "Missing" : "缺票"} {c.missing_receipt_count} (
+                  {formatMoney(c.missing_receipt_amount, c.currency)})
+                </span>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

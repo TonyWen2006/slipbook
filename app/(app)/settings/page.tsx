@@ -45,7 +45,13 @@ import {
   localClearAllData,
   localSaveBudget,
 } from "@/lib/db/dexie";
-import { exportExpensesCsv, exportExpensesJson } from "@/lib/export-utils";
+import { exportExpensesCsv } from "@/lib/export-utils";
+import {
+  exportFullArchiveZip,
+  inspectBackupFile,
+  restoreFullArchive,
+  type InspectedArchive,
+} from "@/lib/full-backup";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import {
   CATEGORY_COLORS,
@@ -89,6 +95,8 @@ export default function SettingsPage() {
   const categories = useLiveQuery(() => db.categories.toArray(), []) ?? [];
   const rules =
     useLiveQuery(() => db.rules.orderBy("priority").toArray(), []) ?? [];
+  const syncConflicts =
+    useLiveQuery(() => db.sync_conflicts.toArray(), []) ?? [];
 
   const [storageEst, setStorageEst] = useState<{
     usageMB: number;
@@ -96,6 +104,11 @@ export default function SettingsPage() {
   } | null>(null);
   const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [exportingArchive, setExportingArchive] = useState(false);
+  const [pendingArchive, setPendingArchive] = useState<InspectedArchive | null>(
+    null
+  );
+  const [restoreNotice, setRestoreNotice] = useState<string | null>(null);
 
   // Account form state
   const [newAccName, setNewAccName] = useState("");
@@ -261,40 +274,79 @@ export default function SettingsPage() {
     if (wipeLocal) await localClearAllData();
   };
 
-  const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleExportFullArchive = async () => {
+    setExportingArchive(true);
+    setRestoreNotice(null);
+    try {
+      const manifest = await exportFullArchiveZip();
+      setRestoreNotice(
+        lang === "en"
+          ? `Exported full archive: ${manifest.counts.expenses} expenses & ${manifest.counts.images} receipt images.`
+          : `已导出完整备份包：含 ${manifest.counts.expenses} 笔账单与 ${manifest.counts.images} 张小票原图（带 manifest 校验）。`
+      );
+    } finally {
+      setExportingArchive(false);
+    }
+  };
+
+  const handleSelectBackupFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    setRestoreNotice(null);
     try {
-      const parsed = JSON.parse(await file.text()) as Expense[];
-      if (!Array.isArray(parsed)) throw new Error("Invalid backup file");
-      await db.expenses.bulkPut(
-        parsed.map((item) => ({
-          ...item,
-          id: item.id || crypto.randomUUID(),
-          sync_status: cloudSyncEnabled ? "pending" : "local_only",
-          is_deleted: false,
-        }))
-      );
-      alert(
-        lang === "en"
-          ? `Imported ${parsed.length} expenses.`
-          : `成功导入 ${parsed.length} 条账单！`
-      );
+      const inspected = await inspectBackupFile(file);
+      setPendingArchive(inspected);
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Import failed");
+      setRestoreNotice(err instanceof Error ? err.message : "Invalid backup file.");
     }
+  };
+
+  const handleConfirmRestore = async (mode: "merge" | "replace") => {
+    if (!pendingArchive) return;
+    const summary = await restoreFullArchive(
+      pendingArchive,
+      mode,
+      cloudSyncEnabled
+    );
+    setPendingArchive(null);
+    setRestoreNotice(
+      lang === "en"
+        ? `Restored (${mode}): ${summary.expensesRestored} expenses, ${summary.imagesRestored} images (${summary.imagesDeduplicated} duplicates skipped).`
+        : `恢复完成（${mode === "merge" ? "去重合并" : "覆盖恢复"}）：${summary.expensesRestored} 笔账单、${summary.imagesRestored} 张图片（跳过 ${summary.imagesDeduplicated} 张重复图）。`
+    );
+  };
+
+  const handleResolveConflict = async (
+    conflictId: string,
+    choice: "local" | "remote"
+  ) => {
+    const c = syncConflicts.find((x) => x.id === conflictId);
+    if (!c) return;
+    if (choice === "remote") {
+      await db.expenses.put({ ...c.remote_snapshot, sync_status: "synced" });
+    } else {
+      await db.expenses.put({
+        ...c.local_snapshot,
+        version: Math.max(c.local_snapshot.version ?? 1, c.remote_snapshot.version ?? 1) + 1,
+        sync_status: "pending",
+        updated_at: new Date().toISOString(),
+      });
+    }
+    await db.sync_conflicts.delete(conflictId);
   };
 
   const handleSafeClearLocal = async () => {
     const confirmWord = window.prompt(
       lang === "en"
-        ? 'A JSON backup will download automatically first. Type "DELETE" to permanently clear local data:'
-        : '清空前会自动下载一份 JSON 备份。请输入 "DELETE" 确认清空本机所有数据：'
+        ? 'A full ZIP backup (including receipt images) will download first. Type "DELETE" to permanently clear local data:'
+        : '清空前会自动下载一份完整 ZIP 备份（含小票原图）。请输入 "DELETE" 确认清空本机所有数据：'
     );
     if (confirmWord !== "DELETE") return;
     if (expenses.length > 0) {
-      exportExpensesJson(expenses);
+      await exportFullArchiveZip();
     }
     await localClearAllData();
   };
@@ -722,16 +774,65 @@ export default function SettingsPage() {
             </div>
           )}
 
+          {syncConflicts.length > 0 && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50/50 p-3 space-y-2 text-xs">
+              <p className="font-semibold text-amber-900">
+                {lang === "en"
+                  ? `Sync Conflicts (${syncConflicts.length} waiting for review)`
+                  : `同步冲突待处理（${syncConflicts.length} 笔）`}
+              </p>
+              {syncConflicts.map((c) => (
+                <div
+                  key={c.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-2.5"
+                >
+                  <div>
+                    <p className="font-medium">
+                      {c.local_snapshot.merchant_name} ({formatMoney(c.local_snapshot.total_amount, c.local_snapshot.currency)})
+                      {" vs "}
+                      {c.remote_snapshot.merchant_name} ({formatMoney(c.remote_snapshot.total_amount, c.remote_snapshot.currency)})
+                    </p>
+                    <p className="text-muted-foreground">{c.reason}</p>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void handleResolveConflict(c.id, "local")}
+                      className="h-7 text-xs"
+                    >
+                      {lang === "en" ? "Keep Local" : "保留本机"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void handleResolveConflict(c.id, "remote")}
+                      className="h-7 text-xs"
+                    >
+                      {lang === "en" ? "Use Cloud" : "采用云端"}
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="flex flex-wrap gap-2 pt-1">
             <Button
               size="sm"
               variant="outline"
-              onClick={() => exportExpensesJson(expenses)}
-              disabled={expenses.length === 0}
+              onClick={() => void handleExportFullArchive()}
+              disabled={exportingArchive}
               className="gap-1.5 text-xs"
             >
               <Download className="h-3.5 w-3.5" />
-              {lang === "en" ? "Export Backup" : "导出备份 (JSON)"}
+              {exportingArchive
+                ? lang === "en"
+                  ? "Packaging..."
+                  : "打包中..."
+                : lang === "en"
+                  ? "Full Backup (ZIP + Images)"
+                  : "导出全量备份包 (ZIP 含原图)"}
             </Button>
             <Button
               size="sm"
@@ -741,19 +842,89 @@ export default function SettingsPage() {
               className="gap-1.5 text-xs"
             >
               <Download className="h-3.5 w-3.5" />
-              {lang === "en" ? "Export Spreadsheet" : "导出表格 (CSV)"}
+              {lang === "en" ? "Export CSV" : "导出表格 (CSV)"}
             </Button>
             <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border px-3 text-xs font-medium hover:bg-secondary">
               <Upload className="h-3.5 w-3.5" />
-              {lang === "en" ? "Restore Backup" : "恢复备份"}
+              {lang === "en" ? "Restore (ZIP / JSON)" : "恢复备份 (ZIP / JSON)"}
               <input
                 type="file"
-                accept="application/json"
-                onChange={handleImportJson}
+                accept=".zip,application/zip,application/json,.json"
+                onChange={handleSelectBackupFile}
                 className="hidden"
               />
             </label>
           </div>
+
+          {restoreNotice && (
+            <p className="rounded-lg bg-secondary px-3 py-2 text-xs text-foreground">
+              {restoreNotice}
+            </p>
+          )}
+
+          {pendingArchive && (
+            <div className="rounded-xl border border-border bg-secondary/40 p-3.5 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">
+                  {lang === "en" ? "Backup Preview" : "备份包校验预览"}
+                </span>
+                <span
+                  className={
+                    pendingArchive.checksumValid
+                      ? "text-emerald-700 font-medium"
+                      : "text-destructive font-medium"
+                  }
+                >
+                  {pendingArchive.checksumValid
+                    ? lang === "en"
+                      ? "SHA-256 Verified ✓"
+                      : "校验通过 ✓"
+                    : lang === "en"
+                      ? "Checksum Mismatch"
+                      : "校验不一致"}
+                </span>
+              </div>
+              <p className="text-muted-foreground font-mono">
+                {pendingArchive.manifest.counts.expenses}{" "}
+                {lang === "en" ? "expenses" : "笔账单"} ·{" "}
+                {pendingArchive.manifest.counts.images}{" "}
+                {lang === "en" ? "images" : "张原图"} ·{" "}
+                {pendingArchive.manifest.counts.accounts}{" "}
+                {lang === "en" ? "accounts" : "个账户"} ·{" "}
+                {pendingArchive.manifest.counts.rules}{" "}
+                {lang === "en" ? "rules" : "条规则"} ·{" "}
+                {pendingArchive.manifest.counts.monthly_closures}{" "}
+                {lang === "en" ? "closures" : "次月结"}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => void handleConfirmRestore("merge")}
+                  className="h-7 text-xs"
+                >
+                  {lang === "en"
+                    ? "Merge (Deduplicate Images)"
+                    : "合并恢复（图片按 SHA-256 去重）"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleConfirmRestore("replace")}
+                  className="h-7 text-xs text-destructive border-destructive/30"
+                >
+                  {lang === "en" ? "Replace All Local Data" : "覆盖替换本机数据"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setPendingArchive(null)}
+                  className="h-7 text-xs"
+                >
+                  {lang === "en" ? "Cancel" : "取消"}
+                </Button>
+              </div>
+            </div>
+          )}
 
           {/* Collapsible Advanced / Technical Controls (hidden from beginners by default) */}
           <div className="pt-2 border-t border-border">

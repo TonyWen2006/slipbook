@@ -13,7 +13,7 @@ import {
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
-export const PROMPT_VERSION = "v2.1";
+export const PROMPT_VERSION = "v2.2";
 
 const SYSTEM_PROMPT = `You are a fast, high-precision receipt and billing-statement extractor.
 The image may be EITHER:
@@ -24,13 +24,13 @@ Rules:
 - Skip income, top-ups, and transfers-in (positive "+" amounts like 轉賬/增值/充值).
 - If the receipt is a REFUND or credit note (e.g. 退款/退貨/Refund/negative total), DO NOT skip it: include it with "is_refund": true and positive "total_amount".
 - For multi-transaction statement lists, keep "items": [] (do not duplicate merchant name into items).
-- For a single itemized receipt, extract line items cleanly.
+- For a single itemized receipt, extract line items cleanly AND include optional numeric "subtotal", "discount", "service_charge", "tax", "tip" if shown on the receipt so totals can be audited.
 - Supported currencies: ${CURRENCIES.join(", ")} (default "HKD" for Hong Kong merchants/Octopus, "CNY" for Mainland China).
 - Supported categories: ${EXPENSE_CATEGORIES.join(", ")}.
 - Set "is_warranty": true and "warranty_months": 12 ONLY for electronics, appliances, or durable goods.
 - If any field (like a cut-off date) is missing/unclear, leave it empty and add the field name to uncertain_fields.
 - Return ONLY compact valid JSON with no markdown:
-{"expenses":[{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"currency":"HKD","category":"other","items":[{"name":"","quantity":1,"unit_price":0,"total_price":0}],"is_warranty":false,"warranty_months":0,"confidence":"high","uncertain_fields":[]}]}`;
+{"expenses":[{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"subtotal":0,"discount":0,"service_charge":0,"tax":0,"tip":0,"currency":"HKD","category":"other","items":[{"name":"","quantity":1,"unit_price":0,"total_price":0}],"is_refund":false,"is_warranty":false,"warranty_months":0,"confidence":"high","uncertain_fields":[]}]}`;
 
 export async function POST(request: Request) {
   try {

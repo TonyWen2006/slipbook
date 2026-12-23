@@ -11,8 +11,10 @@ import type {
   ExpenseCategory,
   ExpenseInput,
   ExtractionCacheEntry,
+  MonthlyClosure,
   RuleRecord,
   StatementTxn,
+  SyncConflict,
 } from "@/lib/types/expense";
 import { CATEGORY_COLORS } from "@/lib/types/expense";
 
@@ -77,6 +79,8 @@ class ReceiptTrackerDB extends Dexie {
   statement_txns!: Table<StatementTxn, string>;
   rules!: Table<RuleRecord, string>;
   extraction_cache!: Table<ExtractionCacheEntry, string>;
+  monthly_closures!: Table<MonthlyClosure, string>;
+  sync_conflicts!: Table<SyncConflict, string>;
 
   constructor() {
     super("ReceiptTrackerLocalDB");
@@ -121,6 +125,24 @@ class ReceiptTrackerDB extends Dexie {
             }
           });
       });
+
+    // Version 3: Monthly Close snapshots + Sync Conflict review queue
+    this.version(3).stores({
+      expenses:
+        "id, ledger_id, user_id, account_id, type, merchant_name, transaction_date, category, category_id, currency, sync_status, updated_at, image_hash, perceptual_hash, is_warranty, is_deleted, parent_id, import_batch_id, *tags, [ledger_id+transaction_date], [account_id+transaction_date]",
+      receipt_images: "id, sha256, created_at",
+      sync_queue: "++id, entity_type, entity_id, action, created_at",
+      budgets: "id, category, updated_at",
+      reports: "id, period_type, created_at",
+      accounts: "id, ledger_id, type, archived",
+      categories: "id, ledger_id, parent_id, key, kind",
+      statement_txns:
+        "id, ledger_id, account_id, txn_time, external_id, match_status, import_batch_id",
+      rules: "id, priority, enabled",
+      extraction_cache: "key, prompt_version, created_at",
+      monthly_closures: "month, closed_at",
+      sync_conflicts: "id, expense_id, detected_at",
+    });
   }
 }
 

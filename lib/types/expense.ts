@@ -148,6 +148,8 @@ export interface StatementTxn {
   source: "alipay" | "wechat" | "bank_csv" | "manual";
   external_id: string;
   matched_expense_id?: string | null;
+  matched_expense_ids?: string[];
+  match_reason?: string;
   match_score?: number;
   match_status: "unmatched" | "matched" | "pending" | "ignored";
   import_batch_id: string;
@@ -200,6 +202,28 @@ export interface ExtractionCacheEntry {
   created_at: string;
 }
 
+export interface MonthlyClosure {
+  month: string; // YYYY-MM (primary key)
+  total_count: number;
+  matched_count: number;
+  missing_receipt_count: number;
+  missing_receipt_amount: number;
+  evidence_coverage_pct: number;
+  currency: Currency;
+  unresolved_ids: string[];
+  notes?: string;
+  closed_at: string;
+}
+
+export interface SyncConflict {
+  id: string;
+  expense_id: string;
+  local_snapshot: Expense;
+  remote_snapshot: Expense;
+  reason: string;
+  detected_at: string;
+}
+
 export const ReceiptExtractionSchema = z.object({
   merchant_name: z.string().trim().default(""),
   date: z
@@ -209,6 +233,11 @@ export const ReceiptExtractionSchema = z.object({
     .or(z.literal(""))
     .default(""),
   total_amount: z.coerce.number().finite().min(0).default(0),
+  subtotal: z.coerce.number().finite().min(0).optional(),
+  discount: z.coerce.number().finite().min(0).optional(),
+  service_charge: z.coerce.number().finite().min(0).optional(),
+  tax: z.coerce.number().finite().min(0).optional(),
+  tip: z.coerce.number().finite().min(0).optional(),
   currency: z.enum(CURRENCIES).catch("HKD").default("HKD"),
   category: z.enum(EXPENSE_CATEGORIES).catch("other").default("other"),
   items: z.array(ExpenseItemSchema).default([]),

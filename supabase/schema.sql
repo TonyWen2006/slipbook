@@ -34,6 +34,7 @@ create table if not exists public.expenses (
   status text not null default 'confirmed' check (status in ('draft', 'confirmed')),
   version integer not null default 1,
   schema_version integer not null default 2,
+  deleted_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -57,6 +58,7 @@ alter table public.expenses add column if not exists warranty_months integer not
 alter table public.expenses add column if not exists is_recurring boolean not null default false;
 alter table public.expenses add column if not exists version integer not null default 1;
 alter table public.expenses add column if not exists schema_version integer not null default 2;
+alter table public.expenses add column if not exists deleted_at timestamptz;
 
 create index if not exists idx_expenses_user_date
   on public.expenses (user_id, transaction_date desc);

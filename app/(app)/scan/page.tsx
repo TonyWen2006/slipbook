@@ -43,6 +43,8 @@ import {
   findDuplicateByImageHash,
 } from "@/lib/duplicate-detection";
 import { computePerceptualDHash } from "@/lib/perceptual-hash";
+import { isPdfFile, renderPdfToImageFile } from "@/lib/pdf-to-image";
+import { verifyReceiptMath, type ReceiptMathCheck } from "@/lib/receipt-math";
 import { applyRules } from "@/lib/rules-engine";
 import { convertAmount } from "@/lib/exchange-rates";
 import {
@@ -54,7 +56,7 @@ import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
 type ScanStage = "idle" | "processing" | "review" | "saved";
-const CLIENT_PROMPT_VERSION = "v2.1";
+const CLIENT_PROMPT_VERSION = "v2.2";
 
 function ScanPageContent() {
   const { t, lang } = useI18n();
@@ -80,6 +82,8 @@ function ScanPageContent() {
   const [imageHash, setImageHash] = useState<string | null>(null);
   const [perceptualHash, setPerceptualHash] = useState<string | null>(null);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
+  const [mathCheck, setMathCheck] = useState<ReceiptMathCheck | null>(null);
+  const [pdfNotice, setPdfNotice] = useState<string | null>(null);
   const [formKey, setFormKey] = useState(0);
 
   const [initialValues, setInitialValues] = useState<
@@ -159,6 +163,9 @@ function ScanPageContent() {
             },
             rules
           );
+
+          const mCheck = verifyReceiptMath(single);
+          setMathCheck(mCheck);
 
           setInitialValues({
             type: single.is_refund ? "refund" : "expense",
@@ -326,15 +333,35 @@ function ScanPageContent() {
 
   const handleFile = useCallback(
     async (file: File) => {
-      if (!file.type.startsWith("image/")) return;
+      const pdf = isPdfFile(file);
+      if (!file.type.startsWith("image/") && !pdf) return;
       setSaveError(null);
       setDuplicateWarning(null);
+      setMathCheck(null);
+      setPdfNotice(null);
       setSavedOfflinePending(false);
       setStage("processing");
-      setStatusText(t.scan.compressing);
+      setStatusText(
+        pdf
+          ? lang === "en"
+            ? "Rendering PDF pages..."
+            : "正在渲染 PDF 页面..."
+          : t.scan.compressing
+      );
 
       try {
-        const result = await compressReceiptImage(file, {
+        let targetFile = file;
+        if (pdf) {
+          const rendered = await renderPdfToImageFile(file, { maxPages: 2 });
+          targetFile = rendered.file;
+          setPdfNotice(
+            lang === "en"
+              ? `Rendered PDF (${rendered.renderedPages}/${rendered.pageCount} page${rendered.pageCount > 1 ? "s" : ""})`
+              : `已转换 PDF（第 1–${rendered.renderedPages} 页，共 ${rendered.pageCount} 页）`
+          );
+        }
+
+        const result = await compressReceiptImage(targetFile, {
           maxWidth: 1024,
           maxHeight: 1600,
           quality: 0.76,
@@ -427,6 +454,8 @@ function ScanPageContent() {
     setImageHash(null);
     setPerceptualHash(null);
     setDuplicateWarning(null);
+    setMathCheck(null);
+    setPdfNotice(null);
     setBatchRows(null);
     setExtractError(null);
     setSaveError(null);
@@ -542,6 +571,8 @@ function ScanPageContent() {
     setImageHash(null);
     setPerceptualHash(null);
     setDuplicateWarning(null);
+    setMathCheck(null);
+    setPdfNotice(null);
     setBatchRows(null);
     setExtractError(null);
     setSaveError(null);
@@ -589,7 +620,7 @@ function ScanPageContent() {
       <input
         ref={albumInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,application/pdf,.pdf"
         onChange={handleInputChange}
         className="hidden"
       />
@@ -679,6 +710,19 @@ function ScanPageContent() {
             <div className="flex items-start gap-2.5 rounded-lg border border-amber-400 bg-amber-50 p-3 text-xs text-amber-900">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
               <span>{duplicateWarning}</span>
+            </div>
+          )}
+
+          {pdfNotice && (
+            <div className="flex items-center gap-2 rounded-lg border border-border bg-secondary px-3 py-2 text-xs text-muted-foreground">
+              <span>{pdfNotice}</span>
+            </div>
+          )}
+
+          {mathCheck && mathCheck.checked && !mathCheck.valid && (
+            <div className="flex items-start gap-2.5 rounded-lg border border-amber-400 bg-amber-50 p-3 text-xs text-amber-900">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+              <span>{lang === "en" ? mathCheck.messageEn : mathCheck.messageZh}</span>
             </div>
           )}
 
