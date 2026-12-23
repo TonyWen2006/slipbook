@@ -21,7 +21,8 @@ The image may be EITHER:
 2) A multi-transaction list / statement screenshot (e.g. Octopus 八達通, Alipay, WeChat Pay, Apple Pay, Bank statement — extract up to 30 expense rows).
 
 Rules:
-- Skip income, top-ups, transfers-in, and refunds (positive "+" amounts like 轉賬/增值/充值/退款).
+- Skip income, top-ups, and transfers-in (positive "+" amounts like 轉賬/增值/充值).
+- If the receipt is a REFUND or credit note (e.g. 退款/退貨/Refund/negative total), DO NOT skip it: include it with "is_refund": true and positive "total_amount".
 - For multi-transaction statement lists, keep "items": [] (do not duplicate merchant name into items).
 - For a single itemized receipt, extract line items cleanly.
 - Supported currencies: ${CURRENCIES.join(", ")} (default "HKD" for Hong Kong merchants/Octopus, "CNY" for Mainland China).

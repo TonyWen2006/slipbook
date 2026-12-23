@@ -5,9 +5,11 @@ import { buildIcsCalendar } from "@/lib/ics-export";
 import { hammingDistanceHex } from "@/lib/perceptual-hash";
 import {
   computeReconciliation,
+  computeTwoWayReconciliation,
   merchantSimilarity,
   scoreReconciliationMatch,
 } from "@/lib/reconciliation";
+import { fromRemoteExpense, toRemoteExpense } from "@/lib/db/sync-mapper";
 import { applyRules } from "@/lib/rules-engine";
 import { detectSubscriptions } from "@/lib/subscriptions";
 import { signApiToken, verifyApiToken } from "@/lib/api-token";
@@ -198,5 +200,128 @@ describe("Perceptual dHash & Subscriptions & ICS & HMAC Token", () => {
     const { token } = signApiToken();
     expect(verifyApiToken(token)).toBe(true);
     expect(verifyApiToken(token + "tampered")).toBe(false);
+  });
+});
+
+describe("Cloud Sync Mapper (v2 schema round-trip)", () => {
+  it("preserves refund type, account_id, parent_id, subcategory_id, and fx fields", () => {
+    const original: Expense = {
+      id: "exp-refund-1",
+      ledger_id: "local-default",
+      user_id: "user-1",
+      type: "refund",
+      account_id: "acc-credit",
+      to_account_id: null,
+      parent_id: "exp-orig-1",
+      merchant_name: "Apple Store (Refund)",
+      transaction_date: "2026-12-22",
+      total_amount: 199,
+      currency: "CNY",
+      fx_rate: 1.07,
+      base_amount: 212.93,
+      category: "shopping",
+      category_id: "cat-shopping",
+      subcategory_id: "sub-electronics",
+      items: [{ name: "Cable", quantity: 1, unit_price: 199, total_price: 199 }],
+      notes: "Returned item",
+      tags: ["refund"],
+      receipt_image_path: null,
+      local_image_id: "local-img-99",
+      image_hash: "sha256-abc",
+      perceptual_hash: "0011223344556677",
+      match_status: "matched",
+      import_batch_id: "batch-1",
+      is_warranty: true,
+      warranty_months: 12,
+      is_recurring: false,
+      status: "draft",
+      sync_status: "local_only",
+      version: 3,
+      created_at: "2026-12-22T08:00:00Z",
+      updated_at: "2026-12-22T09:00:00Z",
+    };
+
+    const remote = toRemoteExpense(original, "user-1", "user-1/2026-12/exp-refund-1.webp");
+    const roundTripped = fromRemoteExpense(remote, original);
+
+    expect(roundTripped.type).toBe("refund");
+    expect(roundTripped.account_id).toBe("acc-credit");
+    expect(roundTripped.parent_id).toBe("exp-orig-1");
+    expect(roundTripped.subcategory_id).toBe("sub-electronics");
+    expect(roundTripped.fx_rate).toBe(1.07);
+    expect(roundTripped.base_amount).toBe(212.93);
+    expect(roundTripped.local_image_id).toBe("local-img-99");
+    expect(roundTripped.status).toBe("draft");
+    expect(roundTripped.version).toBe(3);
+  });
+});
+
+describe("Two-Way Reconciliation (amount mismatch + ledger-only)", () => {
+  it("detects amount_mismatch and reports ledgerOnlyExpenses within statement window", () => {
+    const txns: StatementTxn[] = [
+      {
+        id: "t-tip",
+        ledger_id: "local-default",
+        account_id: "acc-credit",
+        txn_time: "2026-12-20",
+        merchant: "Starbucks HK",
+        amount: 46,
+        currency: "HKD",
+        direction: "out",
+        source: "alipay",
+        external_id: "ext-tip",
+        match_status: "unmatched",
+        import_batch_id: "b2",
+        created_at: "2026-12-20T00:00:00Z",
+      },
+    ];
+
+    const expenses: Expense[] = [
+      {
+        id: "e-tip",
+        user_id: "local",
+        type: "expense",
+        account_id: "acc-credit",
+        merchant_name: "Starbucks HK",
+        transaction_date: "2026-12-20",
+        total_amount: 45,
+        currency: "HKD",
+        category: "food",
+        items: [],
+        notes: "",
+        tags: [],
+        receipt_image_path: null,
+        status: "confirmed",
+        sync_status: "local_only",
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z",
+      },
+      {
+        id: "e-cash",
+        user_id: "local",
+        type: "expense",
+        account_id: "acc-cash",
+        merchant_name: "Street Bakery",
+        transaction_date: "2026-12-20",
+        total_amount: 18,
+        currency: "HKD",
+        category: "food",
+        items: [],
+        notes: "",
+        tags: [],
+        receipt_image_path: null,
+        status: "confirmed",
+        sync_status: "local_only",
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z",
+      },
+    ];
+
+    const report = computeTwoWayReconciliation(txns, expenses);
+    expect(report.statementResults).toHaveLength(1);
+    expect(report.statementResults[0].bucket).toBe("amount_mismatch");
+    expect(report.statementResults[0].amountDiff).toBe(1);
+    expect(report.ledgerOnlyExpenses).toHaveLength(1);
+    expect(report.ledgerOnlyExpenses[0].id).toBe("e-cash");
   });
 });

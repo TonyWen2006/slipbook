@@ -14,6 +14,9 @@ import {
   Archive,
   ShieldCheck,
   RotateCcw,
+  FileSpreadsheet,
+  CheckCircle2,
+  Inbox,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -87,6 +90,11 @@ export default function ExpensesPage() {
   const accountMap = useMemo(
     () => new Map(accounts.map((a) => [a.id, a.name])),
     [accounts]
+  );
+
+  const draftExpenses = useMemo(
+    () => allExpenses.filter((e) => e.status === "draft"),
+    [allExpenses]
   );
 
   const expenses = useMemo(() => {
@@ -279,6 +287,12 @@ export default function ExpensesPage() {
             )}
             {lang === "en" ? "Reimburse ZIP" : "报销打包 ZIP"}
           </Button>
+          <Button variant="outline" size="sm" asChild className="h-8 gap-1 text-xs">
+            <Link href="/reconcile">
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              {lang === "en" ? "Import / Match" : "导入对账"}
+            </Link>
+          </Button>
           <Button asChild size="sm" className="h-8 gap-1.5 text-xs">
             <Link href="/scan">
               <ScanLine className="h-3.5 w-3.5" />
@@ -287,6 +301,56 @@ export default function ExpensesPage() {
           </Button>
         </div>
       </div>
+
+      {/* Review Queue (Draft / Offline-Scanned Inbox) */}
+      {draftExpenses.length > 0 && (
+        <Card className="border-amber-300 bg-amber-50/40 py-4 gap-2">
+          <CardContent className="space-y-2.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
+              <Inbox className="h-4 w-4 text-amber-600" />
+              <span>
+                {lang === "en"
+                  ? `Review Queue (${draftExpenses.length} waiting for confirmation)`
+                  : `待确认收件箱（${draftExpenses.length} 笔待核对）`}
+              </span>
+            </div>
+            <div className="divide-y divide-border rounded-xl border border-border bg-card">
+              {draftExpenses.map((d) => (
+                <div
+                  key={d.id}
+                  className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void openDetail(d)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <p className="font-medium truncate">{d.merchant_name}</p>
+                    <p className="font-mono text-muted-foreground">
+                      {d.transaction_date} · {formatMoney(d.total_amount, d.currency)}
+                    </p>
+                  </button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      void localUpdateExpense(
+                        d.id,
+                        { status: "confirmed" },
+                        cloudSyncEnabled
+                      )
+                    }
+                    className="h-7 gap-1 text-xs shrink-0"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                    {lang === "en" ? "Confirm" : "确认入账"}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       <Card className="border-border shadow-none">
         <CardContent className="pt-4 space-y-3">

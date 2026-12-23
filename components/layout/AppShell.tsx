@@ -20,6 +20,7 @@ import {
   Moon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { SlipbookLogo } from "@/components/brand/SlipbookLogo";
 import { db } from "@/lib/db/dexie";
 import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
@@ -45,6 +46,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             (e) =>
               e.sync_status === "pending" || e.sync_status === "pending_extract"
           )
+          .count(),
+      []
+    ) ?? 0;
+
+  const draftCount =
+    useLiveQuery(
+      () =>
+        db.expenses
+          .filter((e) => !e.is_deleted && e.status === "draft")
           .count(),
       []
     ) ?? 0;
@@ -81,19 +91,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   const desktopNav = [
-    { href: "/dashboard", label: lang === "en" ? "Dashboard" : "看板", icon: LayoutDashboard },
-    { href: "/scan", label: lang === "en" ? "Scan" : "记一笔", icon: ScanLine },
-    { href: "/expenses", label: lang === "en" ? "Expenses" : "账单", icon: ReceiptText },
-    { href: "/reconcile", label: lang === "en" ? "Reconcile" : "导入对账", icon: FileSpreadsheet },
-    { href: "/insights", label: lang === "en" ? "Insights" : "洞察", icon: TrendingUp },
+    { href: "/dashboard", label: lang === "en" ? "Overview" : "看板", icon: LayoutDashboard },
+    { href: "/scan", label: lang === "en" ? "Add" : "记一笔", icon: ScanLine },
+    { href: "/expenses", label: lang === "en" ? "History" : "账单", icon: ReceiptText, badge: draftCount },
     { href: "/assistant", label: lang === "en" ? "Ask" : "查账", icon: MessageSquareText },
+    { href: "/insights", label: lang === "en" ? "Insights" : "洞察", icon: TrendingUp },
+    { href: "/reconcile", label: lang === "en" ? "Import" : "导入对账", icon: FileSpreadsheet },
   ];
 
+  // Plain-language 5-tab mobile bar (no "对账" jargon occupying prime real estate)
   const mobileNav = [
     { href: "/dashboard", label: lang === "en" ? "Home" : "看板", icon: LayoutDashboard },
-    { href: "/expenses", label: lang === "en" ? "Bills" : "账单", icon: ReceiptText },
-    { href: "/scan", label: lang === "en" ? "Scan" : "记一笔", icon: ScanLine, primary: true },
-    { href: "/reconcile", label: lang === "en" ? "Match" : "对账", icon: FileSpreadsheet },
+    { href: "/expenses", label: lang === "en" ? "History" : "账单", icon: ReceiptText, badge: draftCount },
+    { href: "/scan", label: lang === "en" ? "Add" : "记一笔", icon: ScanLine, primary: true },
+    { href: "/assistant", label: lang === "en" ? "Ask" : "查账", icon: MessageSquareText },
     { href: "/insights", label: lang === "en" ? "Insights" : "洞察", icon: TrendingUp },
   ];
 
@@ -105,9 +116,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             href="/dashboard"
             className="flex items-center gap-2.5 font-semibold tracking-tight"
           >
-            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-bold shadow-xs">
-              SB
-            </span>
+            <SlipbookLogo size="md" />
             <span className="text-sm sm:text-[15px]">Slipbook</span>
           </Link>
 
@@ -128,6 +137,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 >
                   <Icon className="h-3.5 w-3.5" />
                   {item.label}
+                  {item.badge ? (
+                    <span className="ml-0.5 rounded-full bg-amber-500 px-1.5 py-0.2 text-[10px] text-white">
+                      {item.badge}
+                    </span>
+                  ) : null}
                 </Link>
               );
             })}
@@ -150,11 +164,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   ? lang === "en"
                     ? "Syncing"
                     : "同步中"
-                  : pendingCount > 0
-                    ? `${pendingCount}`
-                    : lang === "en"
-                      ? "Synced"
-                      : "云同步"}
+                  : lang === "en"
+                    ? "Synced"
+                    : "云同步"}
               </Link>
             ) : (
               <Link
@@ -165,19 +177,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 {lang === "en" ? "Local" : "本地"}
               </Link>
             )}
-
-            <Link
-              href="/assistant"
-              className={cn(
-                "md:hidden inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors",
-                pathname === "/assistant"
-                  ? "bg-primary text-primary-foreground"
-                  : "text-muted-foreground hover:bg-secondary"
-              )}
-              title={lang === "en" ? "Ask" : "查账"}
-            >
-              <MessageSquareText className="h-4 w-4" />
-            </Link>
 
             {installEvent && (
               <Button
@@ -255,12 +254,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  "flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors",
+                  "relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors",
                   active ? "text-foreground" : "text-muted-foreground"
                 )}
               >
                 <Icon className="h-4 w-4" />
                 <span>{item.label}</span>
+                {item.badge ? (
+                  <span className="absolute right-3 top-0.5 h-2 w-2 rounded-full bg-amber-500" />
+                ) : null}
               </Link>
             );
           })}

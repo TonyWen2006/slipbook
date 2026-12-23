@@ -14,6 +14,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
+import { SlipbookLogo } from "@/components/brand/SlipbookLogo";
 import { useI18n } from "@/lib/i18n";
 
 function LoginFormContent() {
@@ -96,9 +97,7 @@ function LoginFormContent() {
       <div className="w-full max-w-sm space-y-6">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <span className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-primary-foreground text-xs font-bold">
-              SB
-            </span>
+            <SlipbookLogo size="md" />
             <span className="font-semibold tracking-tight">{t.appName}</span>
           </div>
           <Button variant="ghost" size="sm" onClick={toggleLang} className="h-8 text-xs">

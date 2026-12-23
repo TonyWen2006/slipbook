@@ -108,7 +108,9 @@ export async function downloadMonthlyShareCard(data: ShareCardData): Promise<voi
   // Footer
   ctx.fillStyle = "#a1a1aa";
   ctx.font = "500 22px system-ui, -apple-system, sans-serif";
-  ctx.fillText("Slipbook · Local-First Ledger · slipbook-tonywens-projects.vercel.app", 80, 1305);
+  const host =
+    typeof window !== "undefined" ? window.location.host : "slipbook.app";
+  ctx.fillText(`Slipbook · Local-First Ledger · ${host}`, 80, 1305);
 
   canvas.toBlob((blob) => {
     if (blob) {

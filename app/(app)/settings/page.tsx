@@ -17,6 +17,9 @@ import {
   Wallet,
   Wand2,
   FolderTree,
+  ChevronDown,
+  ChevronUp,
+  Smartphone,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -111,6 +114,7 @@ export default function SettingsPage() {
   const [budgetInputs, setBudgetInputs] = useState<Record<string, string>>({});
   const [rolloverEnabled, setRolloverEnabled] = useState(false);
   const [budgetSaved, setBudgetSaved] = useState(false);
+  const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
 
   useEffect(() => {
     getStorageEstimate().then(setStorageEst);
@@ -504,16 +508,16 @@ export default function SettingsPage() {
         </CardContent>
       </Card>
 
-      {/* 4. Budgets + Rollover */}
-      <Card className="border-border shadow-none">
+      {/* 4. Budgets */}
+      <Card>
         <CardHeader>
           <CardTitle className="text-base">
-            {lang === "en" ? "Monthly Budgets & Rollover" : "月度预算与结转"}
+            {lang === "en" ? "Monthly Budgets" : "月度预算"}
           </CardTitle>
           <CardDescription>
             {lang === "en"
-              ? `Amounts in ${primaryCurrency}. Enable rollover to carry unspent balance into next month.`
-              : `单位为 ${primaryCurrency}，支持开启「结转上月未用余额」并激活看板预算预测。`}
+              ? `Amounts in ${primaryCurrency}. Leave blank to skip.`
+              : `单位为 ${primaryCurrency}，留空表示不设限。`}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -727,7 +731,7 @@ export default function SettingsPage() {
               className="gap-1.5 text-xs"
             >
               <Download className="h-3.5 w-3.5" />
-              JSON
+              {lang === "en" ? "Export Backup" : "导出备份 (JSON)"}
             </Button>
             <Button
               size="sm"
@@ -737,11 +741,11 @@ export default function SettingsPage() {
               className="gap-1.5 text-xs"
             >
               <Download className="h-3.5 w-3.5" />
-              CSV
+              {lang === "en" ? "Export Spreadsheet" : "导出表格 (CSV)"}
             </Button>
             <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border px-3 text-xs font-medium hover:bg-secondary">
               <Upload className="h-3.5 w-3.5" />
-              {lang === "en" ? "Import JSON" : "导入 JSON"}
+              {lang === "en" ? "Restore Backup" : "恢复备份"}
               <input
                 type="file"
                 accept="application/json"
@@ -749,27 +753,69 @@ export default function SettingsPage() {
                 className="hidden"
               />
             </label>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void handleCleanupOrphans()}
-              className="gap-1.5 text-xs"
-            >
-              {lang === "en" ? "Clean Orphan Images" : "回收孤儿图片"}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void handleSafeClearLocal()}
-              className="gap-1.5 text-xs text-destructive hover:text-destructive border-destructive/30 ml-auto"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {lang === "en" ? "Safe Wipe" : "安全清空"}
-            </Button>
           </div>
-          {cleanupNotice && (
-            <p className="text-xs text-emerald-600">{cleanupNotice}</p>
-          )}
+
+          {/* Collapsible Advanced / Technical Controls (hidden from beginners by default) */}
+          <div className="pt-2 border-t border-border">
+            <button
+              type="button"
+              onClick={() => setShowAdvancedSettings((v) => !v)}
+              className="flex w-full items-center justify-between py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+            >
+              <span>
+                {lang === "en"
+                  ? "Advanced Options (Shortcuts Webhook, Storage Cleanup, Reset)"
+                  : "高级选项（快捷指令自动入账 / 存储清理 / 重置本机数据）"}
+              </span>
+              {showAdvancedSettings ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            {showAdvancedSettings && (
+              <div className="mt-3 space-y-3">
+                {/* iOS Shortcuts / Webhook Guide */}
+                <div className="rounded-xl border border-border bg-secondary/40 p-3 text-xs space-y-1.5">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <Smartphone className="h-3.5 w-3.5" />
+                    {lang === "en"
+                      ? "iOS Shortcuts / PayMe Quick Ingest"
+                      : "iOS 快捷指令 / Apple Wallet 自动入账"}
+                  </div>
+                  <p className="text-muted-foreground leading-relaxed">
+                    {lang === "en"
+                      ? "In Apple Shortcuts, create an automation on Wallet Transaction and POST JSON { merchant, amount, currency } to /api/ingest/quick — or open /scan?ingest=1&merchant=...&amount=... directly."
+                      : "在 iPhone「快捷指令」→「自动化」中监听 Apple Wallet 刷卡交易，直接打开链接 /scan?ingest=1&merchant=商户&amount=金额&currency=HKD，即可一键唤起确认保存。"}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void handleCleanupOrphans()}
+                    className="gap-1.5 text-xs"
+                  >
+                    {lang === "en" ? "Clean Unused Image Cache" : "清理闲置图片缓存"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void handleSafeClearLocal()}
+                    className="gap-1.5 text-xs text-destructive hover:text-destructive border-destructive/30 ml-auto"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {lang === "en" ? "Reset Local Data" : "清空本机数据"}
+                  </Button>
+                </div>
+                {cleanupNotice && (
+                  <p className="text-xs text-emerald-600">{cleanupNotice}</p>
+                )}
+              </div>
+            )}
+          </div>
         </CardContent>
       </Card>
     </div>

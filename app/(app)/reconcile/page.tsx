@@ -31,7 +31,7 @@ import {
   parseBillCsv,
   type ParsedBillResult,
 } from "@/lib/bill-importer";
-import { computeReconciliation } from "@/lib/reconciliation";
+import { computeTwoWayReconciliation } from "@/lib/reconciliation";
 import { applyRules } from "@/lib/rules-engine";
 import { db, localCreateExpense } from "@/lib/db/dexie";
 import { convertAmount } from "@/lib/exchange-rates";
@@ -65,12 +65,17 @@ export default function ReconcilePage() {
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [lastBatchId, setLastBatchId] = useState<string | null>(null);
 
-  const reconciliation = useMemo(
-    () => computeReconciliation(statementTxns, expenses),
+  const twoWay = useMemo(
+    () => computeTwoWayReconciliation(statementTxns, expenses),
     [statementTxns, expenses]
   );
+  const reconciliation = twoWay.statementResults;
+  const ledgerOnlyExpenses = twoWay.ledgerOnlyExpenses;
 
   const autoMatched = reconciliation.filter((r) => r.bucket === "auto_matched");
+  const amountMismatches = reconciliation.filter(
+    (r) => r.bucket === "amount_mismatch"
+  );
   const pendingReview = reconciliation.filter(
     (r) => r.bucket === "pending_review"
   );
@@ -371,39 +376,159 @@ export default function ReconcilePage() {
         </CardContent>
       </Card>
 
-      {/* Reconciliation Summary KPIs */}
-      <div className="grid grid-cols-3 gap-3">
-        <Card className="border-border shadow-none py-3 gap-0.5 border-t-2 border-t-emerald-500">
+      {/* Two-Way Reconciliation Summary KPIs */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <Card className="py-3 gap-0.5 border-t-2 border-t-emerald-500">
           <CardHeader className="pb-0">
             <CardTitle className="text-xs text-muted-foreground">
-              {lang === "en" ? "Matched" : "已匹配小票"}
+              {lang === "en" ? "Matched" : "已对齐"}
             </CardTitle>
           </CardHeader>
           <CardContent className="font-mono text-xl font-bold text-emerald-600">
             {autoMatched.length}
           </CardContent>
         </Card>
-        <Card className="border-border shadow-none py-3 gap-0.5 border-t-2 border-t-amber-500">
+        <Card className="py-3 gap-0.5 border-t-2 border-t-amber-500">
           <CardHeader className="pb-0">
             <CardTitle className="text-xs text-muted-foreground">
-              {lang === "en" ? "Pending Confirm" : "待确认匹配"}
+              {lang === "en" ? "Amount Diff" : "金额有差异"}
             </CardTitle>
           </CardHeader>
           <CardContent className="font-mono text-xl font-bold text-amber-600">
-            {pendingReview.length}
+            {amountMismatches.length + pendingReview.length}
           </CardContent>
         </Card>
-        <Card className="border-border shadow-none py-3 gap-0.5 border-t-2 border-t-red-500">
+        <Card className="py-3 gap-0.5 border-t-2 border-t-red-500">
           <CardHeader className="pb-0">
             <CardTitle className="text-xs text-muted-foreground">
-              {lang === "en" ? "Missing Receipt" : "缺票缺口"}
+              {lang === "en" ? "Statement Only" : "账单有、账本无"}
             </CardTitle>
           </CardHeader>
           <CardContent className="font-mono text-xl font-bold text-red-600">
             {missingReceipts.length}
           </CardContent>
         </Card>
+        <Card className="py-3 gap-0.5 border-t-2 border-t-indigo-500">
+          <CardHeader className="pb-0">
+            <CardTitle className="text-xs text-muted-foreground">
+              {lang === "en" ? "Ledger Only" : "账本有、账单无"}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="font-mono text-xl font-bold text-indigo-600">
+            {ledgerOnlyExpenses.length}
+          </CardContent>
+        </Card>
       </div>
+
+      {/* Amount Mismatches */}
+      {amountMismatches.length > 0 && (
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm flex items-center gap-1.5">
+              <AlertCircle className="h-4 w-4 text-amber-500" />
+              {lang === "en"
+                ? "Amount Mismatch (Tip / FX / Discount)"
+                : "两边都有但金额有差异（小费 / 汇率 / 折扣）"}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="divide-y divide-border p-0">
+            {amountMismatches.map((item) => (
+              <div
+                key={item.txn.id}
+                className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs"
+              >
+                <div className="space-y-0.5">
+                  <p className="font-medium">
+                    {item.txn.merchant} ·{" "}
+                    <span className="font-mono">
+                      {lang === "en" ? "Statement" : "账单"} {formatMoney(item.txn.amount, item.txn.currency)}
+                    </span>{" "}
+                    vs{" "}
+                    <span className="font-mono">
+                      {lang === "en" ? "Receipt" : "小票"}{" "}
+                      {item.bestExpense
+                        ? formatMoney(item.bestExpense.total_amount, item.bestExpense.currency)
+                        : "-"}
+                    </span>
+                  </p>
+                </div>
+                {item.bestExpense && (
+                  <div className="flex gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={async () => {
+                        await db.expenses.update(item.bestExpense!.id, {
+                          total_amount: item.txn.amount,
+                          match_status: "matched",
+                        });
+                        await handleConfirmMatch(item.txn.id, item.bestExpense!.id, item.score);
+                      }}
+                      className="h-7 text-xs"
+                    >
+                      {lang === "en" ? "Use Statement" : "以账单为准"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        void handleConfirmMatch(item.txn.id, item.bestExpense!.id, item.score)
+                      }
+                      className="h-7 text-xs"
+                    >
+                      {lang === "en" ? "Keep Receipt" : "保留小票"}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Reverse Gap: Ledger Only */}
+      {ledgerOnlyExpenses.length > 0 && (
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm flex items-center gap-1.5">
+              <AlertCircle className="h-4 w-4 text-indigo-500" />
+              {lang === "en"
+                ? "In Ledger Only (Cash / Other Card / Duplicate?)"
+                : "账本有、账单无（可能是现金 / 另一张卡 / 重复记账）"}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="divide-y divide-border p-0">
+            {ledgerOnlyExpenses.map((e) => (
+              <div
+                key={e.id}
+                className="flex items-center justify-between gap-3 px-5 py-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="font-medium truncate">{e.merchant_name}</p>
+                  <p className="font-mono text-muted-foreground">
+                    {e.transaction_date}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono font-semibold">
+                    {formatMoney(e.total_amount, e.currency)}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      void db.expenses.update(e.id, { match_status: "ignored" })
+                    }
+                    className="h-7 text-xs"
+                  >
+                    {lang === "en" ? "Mark Checked" : "已核对"}
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       {/* Pending Confirmations */}
       {pendingReview.length > 0 && (

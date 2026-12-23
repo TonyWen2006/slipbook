@@ -212,6 +212,7 @@ export const ReceiptExtractionSchema = z.object({
   currency: z.enum(CURRENCIES).catch("HKD").default("HKD"),
   category: z.enum(EXPENSE_CATEGORIES).catch("other").default("other"),
   items: z.array(ExpenseItemSchema).default([]),
+  is_refund: z.boolean().catch(false).default(false),
   is_warranty: z.boolean().catch(false).default(false),
   warranty_months: z.coerce.number().int().min(0).max(120).catch(0).default(0),
   confidence: z.enum(["high", "medium", "low"]).catch("medium").default("medium"),

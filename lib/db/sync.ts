@@ -1,9 +1,10 @@
 "use client";
 
 import { db, getLocalImageBlob } from "@/lib/db/dexie";
+import { fromRemoteExpense, toRemoteExpense } from "@/lib/db/sync-mapper";
 import { fetchAiEndpoint } from "@/lib/api-client";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
-import type { Expense, ReceiptExtractionResult } from "@/lib/types/expense";
+import type { ReceiptExtractionResult } from "@/lib/types/expense";
 import { getTodayISO } from "@/lib/types/expense";
 
 const LAST_SYNCED_KEY = "rt_last_synced_at_v2";
@@ -21,10 +22,6 @@ export function getLastSyncedAt(): string | null {
   return localStorage.getItem(LAST_SYNCED_KEY);
 }
 
-/**
- * Processes any receipts captured while offline:
- * sends their local image Blob to /api/receipts/extract and updates the local Dexie row.
- */
 export async function processOfflineExtractions(): Promise<number> {
   if (typeof navigator !== "undefined" && !navigator.onLine) return 0;
 
@@ -60,13 +57,13 @@ export async function processOfflineExtractions(): Promise<number> {
         items: first.items?.length ? first.items : exp.items,
         is_warranty: Boolean(first.is_warranty),
         warranty_months: first.warranty_months || (first.is_warranty ? 12 : 0),
-        status: "confirmed",
+        status: "draft", // Lands in Review Queue for user confirmation
         sync_status: exp.user_id !== "local" ? "pending" : "local_only",
         updated_at: new Date().toISOString(),
       });
       count++;
     } catch {
-      // Keep pending_extract for next online attempt
+      // Retain pending_extract for next retry
     }
   }
 
@@ -74,10 +71,10 @@ export async function processOfflineExtractions(): Promise<number> {
 }
 
 /**
- * Two-way incremental sync with Supabase (Last-Write-Wins):
- * 1. Process offline pending AI extractions
- * 2. Push local pending expenses & images to Supabase
- * 3. Pull remote rows with updated_at > last_synced_at and merge into Dexie
+ * Two-way incremental sync with Supabase:
+ * - Preserves ALL v2 ledger fields via toRemoteExpense / fromRemoteExpense
+ * - Deletes sync_queue items only after individual success (never unconditional clear)
+ * - Advances cursor using MAX server updated_at (immune to client clock skew)
  */
 export async function syncWithSupabase(): Promise<SyncResult> {
   const extractedOffline = await processOfflineExtractions();
@@ -109,14 +106,20 @@ export async function syncWithSupabase(): Promise<SyncResult> {
 
     for (const exp of toPush) {
       if (exp.is_deleted) {
-        await supabase.from("expenses").delete().eq("id", exp.id);
-        if (exp.receipt_image_path) {
-          await supabase.storage
-            .from(RECEIPT_BUCKET)
-            .remove([exp.receipt_image_path]);
+        const { error: delErr } = await supabase
+          .from("expenses")
+          .delete()
+          .eq("id", exp.id);
+        if (!delErr) {
+          if (exp.receipt_image_path) {
+            await supabase.storage
+              .from(RECEIPT_BUCKET)
+              .remove([exp.receipt_image_path]);
+          }
+          await db.expenses.delete(exp.id);
+          await db.sync_queue.where("entity_id").equals(exp.id).delete();
+          pushed++;
         }
-        await db.expenses.delete(exp.id);
-        pushed++;
         continue;
       }
 
@@ -139,21 +142,10 @@ export async function syncWithSupabase(): Promise<SyncResult> {
         }
       }
 
-      const { error: upsertErr } = await supabase.from("expenses").upsert({
-        id: exp.id,
-        user_id: user.id,
-        merchant_name: exp.merchant_name,
-        transaction_date: exp.transaction_date,
-        total_amount: exp.total_amount,
-        currency: exp.currency,
-        category: exp.category,
-        items: exp.items,
-        notes: exp.notes,
-        tags: exp.tags,
-        receipt_image_path: remoteImagePath,
-        status: exp.status,
-        updated_at: exp.updated_at,
-      });
+      const payload = toRemoteExpense(exp, user.id, remoteImagePath);
+      const { error: upsertErr } = await supabase
+        .from("expenses")
+        .upsert(payload);
 
       if (!upsertErr) {
         await db.expenses.update(exp.id, {
@@ -161,18 +153,18 @@ export async function syncWithSupabase(): Promise<SyncResult> {
           receipt_image_path: remoteImagePath,
           sync_status: "synced",
         });
+        await db.sync_queue.where("entity_id").equals(exp.id).delete();
         pushed++;
       }
     }
 
-    await db.sync_queue.clear();
-
-    // 2. Pull remote changes incrementally (Last-Write-Wins)
+    // 2. Pull remote changes incrementally using server updated_at cursor
     const lastSynced = getLastSyncedAt();
     let pullQuery = supabase
       .from("expenses")
       .select("*")
-      .order("updated_at", { ascending: true });
+      .order("updated_at", { ascending: true })
+      .order("id", { ascending: true });
 
     if (lastSynced) {
       pullQuery = pullQuery.gt("updated_at", lastSynced);
@@ -181,44 +173,34 @@ export async function syncWithSupabase(): Promise<SyncResult> {
     const { data: remoteRows, error: pullErr } = await pullQuery;
     if (pullErr) throw new Error(pullErr.message);
 
+    let maxServerUpdatedAt = lastSynced;
+
     for (const row of remoteRows ?? []) {
-      const local = await db.expenses.get(String(row.id));
       const remoteUpdated = String(row.updated_at ?? "");
-      if (local && local.updated_at >= remoteUpdated) {
-        continue; // Local is newer or equal (Last-Write-Wins)
+      if (remoteUpdated && (!maxServerUpdatedAt || remoteUpdated > maxServerUpdatedAt)) {
+        maxServerUpdatedAt = remoteUpdated;
       }
 
-      const merged: Expense = {
-        id: String(row.id),
-        user_id: String(row.user_id),
-        merchant_name: String(row.merchant_name ?? ""),
-        transaction_date: String(row.transaction_date ?? "").slice(0, 10),
-        total_amount: Number(row.total_amount ?? 0),
-        currency: (row.currency ?? "HKD") as Expense["currency"],
-        category: (row.category ?? "other") as Expense["category"],
-        items: Array.isArray(row.items) ? row.items : [],
-        notes: String(row.notes ?? ""),
-        tags: Array.isArray(row.tags) ? row.tags : [],
-        receipt_image_path: row.receipt_image_path ?? null,
-        local_image_id: local?.local_image_id ?? null,
-        image_hash: local?.image_hash ?? null,
-        is_warranty: Boolean(row.is_warranty ?? local?.is_warranty ?? false),
-        warranty_months: Number(
-          row.warranty_months ?? local?.warranty_months ?? 0
-        ),
-        is_recurring: Boolean(row.is_recurring ?? local?.is_recurring ?? false),
-        status: row.status === "draft" ? "draft" : "confirmed",
-        sync_status: "synced",
-        is_deleted: false,
-        created_at: String(row.created_at ?? ""),
-        updated_at: remoteUpdated,
-      };
+      const local = await db.expenses.get(String(row.id));
+      // Never overwrite pending local soft-delete or newer local version
+      if (local) {
+        if (local.is_deleted && local.sync_status === "pending") continue;
+        if (
+          local.sync_status === "pending" &&
+          (local.version ?? 1) >= Number(row.version ?? 1)
+        ) {
+          continue;
+        }
+        if (local.updated_at >= remoteUpdated) continue;
+      }
+
+      const merged = fromRemoteExpense(row, local);
       await db.expenses.put(merged);
       pulled++;
     }
 
-    if (typeof window !== "undefined") {
-      localStorage.setItem(LAST_SYNCED_KEY, new Date().toISOString());
+    if (typeof window !== "undefined" && maxServerUpdatedAt) {
+      localStorage.setItem(LAST_SYNCED_KEY, maxServerUpdatedAt);
     }
 
     return { pushed, pulled, extractedOffline };

@@ -10,6 +10,8 @@ import {
   ShieldCheck,
   Repeat,
   Wand2,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -59,6 +61,7 @@ export interface ExpenseFormValues {
 interface ExpenseFormProps {
   initialValues?: Partial<ExpenseFormValues>;
   uncertainFields?: string[];
+  compactDefault?: boolean;
   submitLabel: string;
   isSubmitting?: boolean;
   onSubmit: (values: ExpenseFormValues) => Promise<void> | void;
@@ -68,12 +71,14 @@ interface ExpenseFormProps {
 export function ExpenseForm({
   initialValues,
   uncertainFields = [],
+  compactDefault = false,
   submitLabel,
   isSubmitting = false,
   onSubmit,
   extraActions,
 }: ExpenseFormProps) {
   const { t, lang } = useI18n();
+  const [showAdvanced, setShowAdvanced] = useState(!compactDefault);
 
   const accounts =
     useLiveQuery(
@@ -301,71 +306,7 @@ export function ExpenseForm({
         </div>
       )}
 
-      {/* Transaction Type Switcher */}
-      <div className="grid grid-cols-4 gap-1 rounded-lg border border-border bg-secondary/40 p-1">
-        {typeOptions.map((opt) => (
-          <button
-            key={opt.id}
-            type="button"
-            onClick={() => setTxType(opt.id)}
-            className={cn(
-              "rounded-md py-1.5 text-xs font-medium transition-colors",
-              txType === opt.id
-                ? "bg-background text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-          >
-            {opt.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Account(s) */}
-      <div className={cn("grid gap-3", txType === "transfer" ? "grid-cols-2" : "grid-cols-1")}>
-        <div className="space-y-1.5">
-          <Label>
-            {txType === "transfer"
-              ? lang === "en"
-                ? "From Account"
-                : "转出账户"
-              : lang === "en"
-                ? "Account / Payment"
-                : "支付账户"}
-          </Label>
-          <Select value={accountId} onValueChange={setAccountId} disabled={isSubmitting}>
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {accounts.map((acc) => (
-                <SelectItem key={acc.id} value={acc.id}>
-                  {acc.name} ({acc.currency})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-
-        {txType === "transfer" && (
-          <div className="space-y-1.5">
-            <Label>{lang === "en" ? "To Account" : "转入账户"}</Label>
-            <Select value={toAccountId} onValueChange={setToAccountId} disabled={isSubmitting}>
-              <SelectTrigger className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {accounts.map((acc) => (
-                  <SelectItem key={acc.id} value={acc.id}>
-                    {acc.name} ({acc.currency})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        )}
-      </div>
-
-      {/* Merchant */}
+      {/* Core 3 fields: Merchant, Amount (+Currency), Category */}
       <div className="space-y-1.5">
         <div className="flex items-center justify-between">
           <Label htmlFor="merchant_name">{t.form.merchant}</Label>
@@ -383,7 +324,6 @@ export function ExpenseForm({
         />
       </div>
 
-      {/* Amount + Currency */}
       <div className="grid grid-cols-3 gap-3">
         <div className="col-span-2 space-y-1.5">
           <div className="flex items-center justify-between">
@@ -427,224 +367,309 @@ export function ExpenseForm({
         </div>
       </div>
 
-      {/* Date + Category + Subcategory */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <Label htmlFor="transaction_date">{t.form.date}</Label>
-            {isUncertain("date") && (
-              <Badge variant="warning">{t.form.uncertainBadge}</Badge>
-            )}
-          </div>
-          <Input
-            id="transaction_date"
-            type="date"
-            value={transactionDate}
-            onChange={(e) => setTransactionDate(e.target.value)}
-            className={cn(highlightClass("date"))}
-            disabled={isSubmitting}
-          />
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between">
+          <Label>{t.form.category}</Label>
+          {isUncertain("category") && (
+            <Badge variant="warning">{t.form.uncertainBadge}</Badge>
+          )}
         </div>
-
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <Label>{t.form.category}</Label>
-            {isUncertain("category") && (
-              <Badge variant="warning">{t.form.uncertainBadge}</Badge>
-            )}
-          </div>
-          <Select
-            value={category}
-            onValueChange={(v) => handleCategoryChange(v as ExpenseCategory)}
-            disabled={isSubmitting}
-          >
-            <SelectTrigger className={cn("w-full", highlightClass("category"))}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {EXPENSE_CATEGORIES.map((cat) => (
-                <SelectItem key={cat} value={cat}>
-                  {t.categories[cat]}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
+        <Select
+          value={category}
+          onValueChange={(v) => handleCategoryChange(v as ExpenseCategory)}
+          disabled={isSubmitting}
+        >
+          <SelectTrigger className={cn("w-full", highlightClass("category"))}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {EXPENSE_CATEGORIES.map((cat) => (
+              <SelectItem key={cat} value={cat}>
+                {t.categories[cat]}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
 
-      {subCategories.length > 0 && (
-        <div className="space-y-1.5">
-          <Label>{lang === "en" ? "Subcategory (Optional)" : "二级分类（可选）"}</Label>
-          <Select
-            value={subcategoryId}
-            onValueChange={setSubcategoryId}
-            disabled={isSubmitting}
-          >
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="none">
-                {lang === "en" ? "— None —" : "— 不选二级分类 —"}
-              </SelectItem>
-              {subCategories.map((sub) => (
-                <SelectItem key={sub.id} value={sub.id}>
-                  {lang === "en" ? sub.name_en : sub.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
+      {/* Collapsible More Options for beginners */}
+      {compactDefault && (
+        <button
+          type="button"
+          onClick={() => setShowAdvanced((v) => !v)}
+          className="flex w-full items-center justify-between rounded-xl border border-border bg-secondary/40 px-3.5 py-2 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+        >
+          <span>
+            {lang === "en"
+              ? "More options (Account, Date, Items, Tags, Warranty)"
+              : "更多选项（账户 / 日期 / 明细 / 标签 / 保修）"}
+          </span>
+          {showAdvanced ? (
+            <ChevronUp className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronDown className="h-3.5 w-3.5" />
+          )}
+        </button>
       )}
 
-      {/* Line Items */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <Label>{t.form.items}</Label>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={handleAddItem}
-            disabled={isSubmitting}
-            className="h-7 gap-1 px-2 text-xs"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            {t.form.addItem}
-          </Button>
-        </div>
-
-        {items.length === 0 ? (
-          <p className="rounded-md border border-dashed border-border py-2.5 text-center text-xs text-muted-foreground">
-            {t.form.noItems}
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {items.map((item, idx) => (
-              <div
-                key={idx}
-                className="grid grid-cols-12 items-center gap-1.5 rounded-md border border-border p-2"
+      {showAdvanced && (
+        <div className="space-y-4 pt-1">
+          {/* Transaction Type Switcher */}
+          <div className="grid grid-cols-4 gap-1 rounded-lg border border-border bg-secondary/40 p-1">
+            {typeOptions.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setTxType(opt.id)}
+                className={cn(
+                  "rounded-md py-1.5 text-xs font-medium transition-colors",
+                  txType === opt.id
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
               >
-                <Input
-                  value={item.name}
-                  onChange={(e) => handleUpdateItem(idx, { name: e.target.value })}
-                  placeholder={t.form.itemName}
-                  className="col-span-5 h-8 text-xs"
-                  disabled={isSubmitting}
-                />
-                <Input
-                  type="number"
-                  step="1"
-                  min="1"
-                  value={item.quantity}
-                  onChange={(e) =>
-                    handleUpdateItem(idx, { quantity: Number(e.target.value) || 1 })
-                  }
-                  className="col-span-2 h-8 text-xs font-mono"
-                  disabled={isSubmitting}
-                />
-                <Input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  value={item.total_price}
-                  onChange={(e) => {
-                    const total = Number(e.target.value) || 0;
-                    const qty = item.quantity > 0 ? item.quantity : 1;
-                    handleUpdateItem(idx, {
-                      total_price: total,
-                      unit_price: Number((total / qty).toFixed(2)),
-                    });
-                  }}
-                  className="col-span-4 h-8 text-xs font-mono"
-                  disabled={isSubmitting}
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={() => handleRemoveItem(idx)}
-                  disabled={isSubmitting}
-                  className="col-span-1 h-8 w-8 text-muted-foreground hover:text-destructive"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </Button>
-              </div>
+                {opt.label}
+              </button>
             ))}
           </div>
-        )}
-      </div>
 
-      {/* Smart Flags */}
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-secondary/40 p-2.5 text-xs">
-        <button
-          type="button"
-          onClick={() => setIsWarranty((v) => !v)}
-          className={cn(
-            "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors",
-            isWarranty
-              ? "border-emerald-300 bg-emerald-50 text-emerald-700"
-              : "border-border bg-background text-muted-foreground hover:text-foreground"
-          )}
-        >
-          <ShieldCheck className="h-3.5 w-3.5" />
-          {lang === "en" ? "Warranty Proof" : "保修凭证"}
-        </button>
+          {/* Account(s) + Date */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label>
+                {txType === "transfer"
+                  ? lang === "en"
+                    ? "From Account"
+                    : "转出账户"
+                  : lang === "en"
+                    ? "Account / Payment"
+                    : "支付账户"}
+              </Label>
+              <Select value={accountId} onValueChange={setAccountId} disabled={isSubmitting}>
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {accounts.map((acc) => (
+                    <SelectItem key={acc.id} value={acc.id}>
+                      {acc.name} ({acc.currency})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
 
-        {isWarranty && (
-          <div className="inline-flex items-center gap-1">
-            <Input
-              type="number"
-              min={1}
-              max={120}
-              value={warrantyMonths}
-              onChange={(e) => setWarrantyMonths(Number(e.target.value) || 12)}
-              className="h-7 w-16 font-mono text-xs"
-            />
-            <span className="text-muted-foreground">
-              {lang === "en" ? "mo" : "个月"}
-            </span>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <Label htmlFor="transaction_date">{t.form.date}</Label>
+                {isUncertain("date") && (
+                  <Badge variant="warning">{t.form.uncertainBadge}</Badge>
+                )}
+              </div>
+              <Input
+                id="transaction_date"
+                type="date"
+                value={transactionDate}
+                onChange={(e) => setTransactionDate(e.target.value)}
+                className={cn(highlightClass("date"))}
+                disabled={isSubmitting}
+              />
+            </div>
           </div>
-        )}
 
-        <button
-          type="button"
-          onClick={() => setIsRecurring((v) => !v)}
-          className={cn(
-            "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors",
-            isRecurring
-              ? "border-indigo-300 bg-indigo-50 text-indigo-700"
-              : "border-border bg-background text-muted-foreground hover:text-foreground"
+          {txType === "transfer" && (
+            <div className="space-y-1.5">
+              <Label>{lang === "en" ? "To Account" : "转入账户"}</Label>
+              <Select value={toAccountId} onValueChange={setToAccountId} disabled={isSubmitting}>
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {accounts.map((acc) => (
+                    <SelectItem key={acc.id} value={acc.id}>
+                      {acc.name} ({acc.currency})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           )}
-        >
-          <Repeat className="h-3.5 w-3.5" />
-          {lang === "en" ? "Recurring" : "周期订阅"}
-        </button>
-      </div>
 
-      {/* Tags + Notes */}
-      <div className="space-y-1.5">
-        <Label htmlFor="tags">{t.form.tags}</Label>
-        <Input
-          id="tags"
-          value={tagsInput}
-          onChange={(e) => setTagsInput(e.target.value)}
-          placeholder={t.form.tagsPlaceholder}
-          disabled={isSubmitting}
-        />
-      </div>
+          {subCategories.length > 0 && (
+            <div className="space-y-1.5">
+              <Label>{lang === "en" ? "Subcategory (Optional)" : "二级分类（可选）"}</Label>
+              <Select
+                value={subcategoryId}
+                onValueChange={setSubcategoryId}
+                disabled={isSubmitting}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">
+                    {lang === "en" ? "— None —" : "— 不选二级分类 —"}
+                  </SelectItem>
+                  {subCategories.map((sub) => (
+                    <SelectItem key={sub.id} value={sub.id}>
+                      {lang === "en" ? sub.name_en : sub.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
 
-      <div className="space-y-1.5">
-        <Label htmlFor="notes">{t.form.notes}</Label>
-        <Textarea
-          id="notes"
-          value={notes}
-          onChange={(e) => setNotes(e.target.value)}
-          placeholder={t.form.notesPlaceholder}
-          rows={2}
-          disabled={isSubmitting}
-        />
-      </div>
+          {/* Line Items */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label>{t.form.items}</Label>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleAddItem}
+                disabled={isSubmitting}
+                className="h-7 gap-1 px-2 text-xs"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {t.form.addItem}
+              </Button>
+            </div>
+
+            {items.length === 0 ? (
+              <p className="rounded-md border border-dashed border-border py-2.5 text-center text-xs text-muted-foreground">
+                {t.form.noItems}
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {items.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className="grid grid-cols-12 items-center gap-1.5 rounded-md border border-border p-2"
+                  >
+                    <Input
+                      value={item.name}
+                      onChange={(e) => handleUpdateItem(idx, { name: e.target.value })}
+                      placeholder={t.form.itemName}
+                      className="col-span-5 h-8 text-xs"
+                      disabled={isSubmitting}
+                    />
+                    <Input
+                      type="number"
+                      step="1"
+                      min="1"
+                      value={item.quantity}
+                      onChange={(e) =>
+                        handleUpdateItem(idx, { quantity: Number(e.target.value) || 1 })
+                      }
+                      className="col-span-2 h-8 text-xs font-mono"
+                      disabled={isSubmitting}
+                    />
+                    <Input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={item.total_price}
+                      onChange={(e) => {
+                        const total = Number(e.target.value) || 0;
+                        const qty = item.quantity > 0 ? item.quantity : 1;
+                        handleUpdateItem(idx, {
+                          total_price: total,
+                          unit_price: Number((total / qty).toFixed(2)),
+                        });
+                      }}
+                      className="col-span-4 h-8 text-xs font-mono"
+                      disabled={isSubmitting}
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      onClick={() => handleRemoveItem(idx)}
+                      disabled={isSubmitting}
+                      className="col-span-1 h-8 w-8 text-muted-foreground hover:text-destructive"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Smart Flags */}
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-secondary/40 p-2.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setIsWarranty((v) => !v)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors",
+                isWarranty
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                  : "border-border bg-background text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {lang === "en" ? "Warranty Proof" : "保修凭证"}
+            </button>
+
+            {isWarranty && (
+              <div className="inline-flex items-center gap-1">
+                <Input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={warrantyMonths}
+                  onChange={(e) => setWarrantyMonths(Number(e.target.value) || 12)}
+                  className="h-7 w-16 font-mono text-xs"
+                />
+                <span className="text-muted-foreground">
+                  {lang === "en" ? "mo" : "个月"}
+                </span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsRecurring((v) => !v)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors",
+                isRecurring
+                  ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                  : "border-border bg-background text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Repeat className="h-3.5 w-3.5" />
+              {lang === "en" ? "Recurring" : "周期订阅"}
+            </button>
+          </div>
+
+          {/* Tags + Notes */}
+          <div className="space-y-1.5">
+            <Label htmlFor="tags">{t.form.tags}</Label>
+            <Input
+              id="tags"
+              value={tagsInput}
+              onChange={(e) => setTagsInput(e.target.value)}
+              placeholder={t.form.tagsPlaceholder}
+              disabled={isSubmitting}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="notes">{t.form.notes}</Label>
+            <Textarea
+              id="notes"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder={t.form.notesPlaceholder}
+              rows={2}
+              disabled={isSubmitting}
+            />
+          </div>
+        </div>
+      )}
 
       <div className="flex flex-col sm:flex-row gap-2 pt-1">
         <Button type="submit" disabled={isSubmitting} className="flex-1 h-10">

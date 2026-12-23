@@ -29,6 +29,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { db } from "@/lib/db/dexie";
+import { seedSampleExpenses } from "@/lib/sample-data";
 import { convertAmount } from "@/lib/exchange-rates";
 import { computeBudgetForecast } from "@/lib/budget-forecast";
 import { detectSubscriptions } from "@/lib/subscriptions";
@@ -362,6 +363,46 @@ export default function DashboardPage() {
     { id: "30d", label: t.dashboard.period30d },
     { id: "all", label: t.dashboard.periodAll },
   ];
+
+  // Clean empty state for first-time users: hide $0 budget forecast, reminders, and summary cards
+  if (allExpenses.length === 0) {
+    return (
+      <div className="mx-auto max-w-xl py-8 space-y-6">
+        <Card className="py-10">
+          <CardContent className="flex flex-col items-center justify-center gap-4 text-center">
+            <h1 className="text-xl font-semibold tracking-tight">
+              {t.dashboard.emptyTitle}
+            </h1>
+            <p className="max-w-sm text-sm text-muted-foreground leading-relaxed">
+              {lang === "en"
+                ? "Snap a receipt, import an Alipay/WeChat statement, or load sample data to explore Slipbook. Everything stays locally on your device."
+                : "拍一张小票开始记账，或者先加载示例账单逛一逛。所有数据默认只保存在你的设备本地，无需注册。"}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+              <Button asChild className="rounded-xl gap-1.5">
+                <Link href="/scan">
+                  <ScanLine className="h-4 w-4" />
+                  {t.dashboard.scanNow}
+                </Link>
+              </Button>
+              <Button
+                variant="outline"
+                className="rounded-xl"
+                onClick={() => void seedSampleExpenses()}
+              >
+                {lang === "en" ? "Load Sample Data" : "加载示例账单体验"}
+              </Button>
+              <Button variant="ghost" asChild className="rounded-xl text-xs">
+                <Link href="/reconcile">
+                  {lang === "en" ? "Import Statement CSV" : "导入支付宝/微信账单"}
+                </Link>
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

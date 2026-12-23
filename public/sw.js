@@ -1,26 +1,8 @@
 const SHARE_CACHE_NAME = "receipt-share-target-v1";
 const SHARE_CACHE_KEY = "/__shared-receipt__";
-const APP_SHELL_CACHE = "rt-app-shell-v2";
-const PRECACHE_URLS = [
-  "/",
-  "/dashboard",
-  "/scan",
-  "/expenses",
-  "/reconcile",
-  "/insights",
-  "/assistant",
-  "/settings",
-  "/manifest.json",
-  "/icon-192x192.png",
-  "/icon-512x512.png",
-];
+const APP_SHELL_CACHE = "slipbook-shell-v3";
 
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(APP_SHELL_CACHE)
-      .then((cache) => cache.addAll(PRECACHE_URLS).catch(() => {}))
-  );
+self.addEventListener("install", () => {
   self.skipWaiting();
 });
 
@@ -51,35 +33,56 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 3. Stale-While-Revalidate for same-origin pages & static assets (true offline cold start)
-  if (url.origin === self.location.origin) {
+  if (url.origin !== self.location.origin) return;
+
+  // 3. Navigation requests: Network-First (3s timeout) -> cache fallback
+  // Prevents stale HTML referencing deleted Next.js chunks after a new deployment!
+  if (event.request.mode === "navigate") {
+    event.respondWith(networkFirstNavigate(event.request));
+    return;
+  }
+
+  // 4. Static assets (_next/static, icons, manifest): Cache-First + background update
+  if (
+    url.pathname.startsWith("/_next/static/") ||
+    url.pathname.endsWith(".png") ||
+    url.pathname === "/manifest.json"
+  ) {
     event.respondWith(
       caches.open(APP_SHELL_CACHE).then(async (cache) => {
         const cached = await cache.match(event.request);
-        const networkPromise = fetch(event.request)
-          .then((res) => {
-            if (res && res.ok) {
-              cache.put(event.request, res.clone());
-            }
-            return res;
-          })
-          .catch(() => null);
-
-        if (cached) {
-          event.waitUntil(networkPromise);
-          return cached;
+        if (cached) return cached;
+        try {
+          const res = await fetch(event.request);
+          if (res && res.ok) cache.put(event.request, res.clone());
+          return res;
+        } catch {
+          return new Response("", { status: 503 });
         }
-        const netRes = await networkPromise;
-        if (netRes) return netRes;
-        // Fallback to cached dashboard shell when navigating offline
-        if (event.request.mode === "navigate") {
-          return (await cache.match("/dashboard")) || new Response("Offline", { status: 503 });
-        }
-        return new Response("Offline", { status: 503 });
       })
     );
   }
 });
+
+async function networkFirstNavigate(request) {
+  const cache = await caches.open(APP_SHELL_CACHE);
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const res = await fetch(request, { signal: controller.signal });
+    clearTimeout(timer);
+    if (res && res.ok) {
+      cache.put(request, res.clone());
+    }
+    return res;
+  } catch {
+    return (
+      (await cache.match(request)) ||
+      (await cache.match("/dashboard")) ||
+      new Response("Offline", { status: 503 })
+    );
+  }
+}
 
 async function handleShareTarget(request) {
   try {

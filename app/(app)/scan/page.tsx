@@ -161,7 +161,7 @@ function ScanPageContent() {
           );
 
           setInitialValues({
-            type: "expense",
+            type: single.is_refund ? "refund" : "expense",
             account_id: ruled.account_id || "acc-octopus",
             merchant_name: single.merchant_name,
             transaction_date: single.date || getTodayISO(),
@@ -260,7 +260,10 @@ function ScanPageContent() {
 
         const json = await res.json();
         if (!res.ok || !json.success) {
-          throw new Error(json.error || `HTTP ${res.status}`);
+          if (res.status === 429) {
+            throw new Error("RATE_LIMIT");
+          }
+          throw new Error("EXTRACT_FAILED");
         }
 
         const list: ReceiptExtractionResult[] = Array.isArray(
@@ -283,8 +286,15 @@ function ScanPageContent() {
         await populateExtractedList(list);
       } catch (err) {
         setBatchRows(null);
+        const code = err instanceof Error ? err.message : "";
         setExtractError(
-          err instanceof Error ? err.message : t.scan.extractFailed
+          code === "RATE_LIMIT"
+            ? lang === "en"
+              ? "Too many scans right now — please wait a moment or fill in the form below."
+              : "当前识别次数较多，请稍候片刻再试，也可以直接填写下方表单保存。"
+            : lang === "en"
+              ? "Could not read this photo clearly. You can type the amount below or choose another photo."
+              : "这张图片暂未识别成功，你可以直接填写下方金额和商家，或换一张更清晰的照片。"
         );
         setInitialValues({
           type: "expense",
@@ -363,6 +373,30 @@ function ScanPageContent() {
   );
 
   useEffect(() => {
+    // Handle Quick Ingest deep links (/scan?ingest=1&merchant=...&amount=...)
+    if (searchParams.get("ingest") === "1" && !shareConsumedRef.current) {
+      shareConsumedRef.current = true;
+      const m = searchParams.get("merchant") || "";
+      const a = Number(searchParams.get("amount") || 0);
+      const c = (searchParams.get("currency") || primaryCurrency) as ExpenseFormValues["currency"];
+      const d = searchParams.get("date") || getTodayISO();
+      setInitialValues({
+        type: "expense",
+        account_id: "acc-octopus",
+        merchant_name: m,
+        total_amount: a,
+        currency: c,
+        transaction_date: d,
+        category: "other",
+        items: [],
+        notes: searchParams.get("source") ? `Imported via ${searchParams.get("source")}` : "",
+        tags: [],
+      });
+      setFormKey((k) => k + 1);
+      setStage("review");
+      return;
+    }
+
     if (searchParams.get("source") !== "share" || shareConsumedRef.current) {
       return;
     }
@@ -373,7 +407,7 @@ function ScanPageContent() {
         void handleFile(file);
       }
     });
-  }, [searchParams, handleFile]);
+  }, [searchParams, handleFile, primaryCurrency]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -692,8 +726,8 @@ function ScanPageContent() {
           )}
 
           {extractError && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-              {t.scan.extractFailed} ({extractError})
+            <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+              {extractError}
             </div>
           )}
 
@@ -719,6 +753,7 @@ function ScanPageContent() {
                   key={formKey}
                   initialValues={initialValues}
                   uncertainFields={uncertainFields}
+                  compactDefault={true}
                   submitLabel={saving ? t.scan.saving : t.scan.saveBtn}
                   isSubmitting={saving}
                   onSubmit={handleSaveSingle}

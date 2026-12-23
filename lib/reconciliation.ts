@@ -32,13 +32,6 @@ function dayDiff(dateA: string, dateB: string): number {
   return Math.abs(Math.round((d1 - d2) / 86400000));
 }
 
-/**
- * Statement ↔ Receipt matching score (0–100, or -1 if incompatible):
- * - Amount:   up to 40 pts
- * - Date:     up to 25 pts (0d=25, ±1d=20, ±3d=12, ±7d=5)
- * - Merchant: up to 25 pts
- * - Account:  up to 10 pts
- */
 export function scoreReconciliationMatch(
   txn: Pick<StatementTxn, "amount" | "txn_time" | "merchant" | "account_id" | "direction">,
   exp: Pick<Expense, "total_amount" | "transaction_date" | "merchant_name" | "account_id" | "type">
@@ -80,25 +73,53 @@ export interface ReconciliationCandidate {
   txn: StatementTxn;
   bestExpense: Expense | null;
   score: number;
-  bucket: "auto_matched" | "pending_review" | "unmatched";
+  amountDiff: number;
+  bucket: "auto_matched" | "amount_mismatch" | "pending_review" | "unmatched";
+}
+
+export interface TwoWayReconciliationReport {
+  statementResults: ReconciliationCandidate[];
+  /** Ledger expenses within the statement date window that have no matching statement txn */
+  ledgerOnlyExpenses: Expense[];
 }
 
 export function computeReconciliation(
   txns: StatementTxn[],
   expenses: Expense[]
 ): ReconciliationCandidate[] {
-  const activeExpenses = expenses.filter((e) => !e.is_deleted);
+  return computeTwoWayReconciliation(txns, expenses).statementResults;
+}
+
+/**
+ * Two-way reconciliation:
+ * - auto_matched:    score >= 80 and exact amount (< 0.01 diff)
+ * - amount_mismatch: same merchant/date window (score >= 55) but amount differs (>= 0.01)
+ * - pending_review:  score 55..79 with exact amount
+ * - unmatched:       statement has txn, ledger has none (missing receipt / unlogged)
+ * - ledgerOnlyExpenses: ledger has expense in statement date range, statement has none
+ */
+export function computeTwoWayReconciliation(
+  txns: StatementTxn[],
+  expenses: Expense[]
+): TwoWayReconciliationReport {
+  const activeExpenses = expenses.filter(
+    (e) => !e.is_deleted && (e.type ?? "expense") === "expense"
+  );
   const usedExpenseIds = new Set<string>();
 
-  return txns.map((txn) => {
+  const statementResults: ReconciliationCandidate[] = txns.map((txn) => {
     if (txn.match_status === "matched" && txn.matched_expense_id) {
       const matched =
         activeExpenses.find((e) => e.id === txn.matched_expense_id) ?? null;
       if (matched) usedExpenseIds.add(matched.id);
+      const diff = matched
+        ? Number(Math.abs(txn.amount - matched.total_amount).toFixed(2))
+        : 0;
       return {
         txn,
         bestExpense: matched,
         score: txn.match_score ?? 100,
+        amountDiff: diff,
         bucket: "auto_matched",
       };
     }
@@ -115,21 +136,33 @@ export function computeReconciliation(
       }
     }
 
-    if (best && bestScore >= 80) {
-      usedExpenseIds.add(best.id);
-      return {
-        txn,
-        bestExpense: best,
-        score: bestScore,
-        bucket: "auto_matched",
-      };
-    }
-
     if (best && bestScore >= 55) {
+      const diff = Number(Math.abs(txn.amount - best.total_amount).toFixed(2));
+      if (bestScore >= 80 && diff < 0.01) {
+        usedExpenseIds.add(best.id);
+        return {
+          txn,
+          bestExpense: best,
+          score: bestScore,
+          amountDiff: diff,
+          bucket: "auto_matched",
+        };
+      }
+      if (diff >= 0.01) {
+        usedExpenseIds.add(best.id);
+        return {
+          txn,
+          bestExpense: best,
+          score: bestScore,
+          amountDiff: diff,
+          bucket: "amount_mismatch",
+        };
+      }
       return {
         txn,
         bestExpense: best,
         score: bestScore,
+        amountDiff: diff,
         bucket: "pending_review",
       };
     }
@@ -138,7 +171,26 @@ export function computeReconciliation(
       txn,
       bestExpense: null,
       score: Math.max(0, bestScore),
+      amountDiff: 0,
       bucket: "unmatched",
     };
   });
+
+  // Compute reverse gap: ledger expenses inside statement date range with no matching txn
+  let ledgerOnlyExpenses: Expense[] = [];
+  if (txns.length > 0) {
+    const dates = txns.map((t) => t.txn_time.slice(0, 10)).sort();
+    const minDate = dates[0];
+    const maxDate = dates[dates.length - 1];
+    ledgerOnlyExpenses = activeExpenses.filter(
+      (e) =>
+        !usedExpenseIds.has(e.id) &&
+        e.match_status !== "matched" &&
+        e.match_status !== "ignored" &&
+        e.transaction_date >= minDate &&
+        e.transaction_date <= maxDate
+    );
+  }
+
+  return { statementResults, ledgerOnlyExpenses };
 }

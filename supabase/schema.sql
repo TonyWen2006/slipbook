@@ -1,43 +1,71 @@
 -- =============================================================================
--- AI Receipt Tracker (V2 + V3) - Supabase PostgreSQL & Storage Schema + RLS
--- Safe to run on both fresh projects and existing V1 databases
+-- Slipbook (Schema v2) - Supabase PostgreSQL & Storage Schema + RLS
+-- Safe to run on both fresh projects and existing v1 databases
 -- =============================================================================
 
 create table if not exists public.expenses (
   id uuid primary key default gen_random_uuid(),
+  ledger_id text not null default 'local-default',
   user_id uuid not null references auth.users(id) on delete cascade,
+  type text not null default 'expense' check (type in ('expense', 'income', 'transfer', 'refund')),
+  account_id text not null default 'acc-octopus',
+  to_account_id text,
+  parent_id uuid references public.expenses(id) on delete set null,
   merchant_name text not null,
   transaction_date date not null default current_date,
-  total_amount numeric(12, 2) not null check (total_amount >= 0),
+  total_amount numeric(14, 2) not null check (total_amount >= 0),
   currency text not null default 'HKD',
+  fx_rate numeric(14, 6),
+  base_amount numeric(14, 2),
   category text not null default 'other',
+  category_id text not null default 'cat-other',
+  subcategory_id text,
   items jsonb not null default '[]'::jsonb,
   notes text not null default '',
   tags text[] not null default '{}',
   receipt_image_path text,
   image_hash text,
+  perceptual_hash text,
+  match_status text not null default 'unmatched' check (match_status in ('unmatched', 'matched', 'ignored')),
+  import_batch_id text,
   is_warranty boolean not null default false,
   warranty_months integer not null default 0,
   is_recurring boolean not null default false,
   status text not null default 'confirmed' check (status in ('draft', 'confirmed')),
+  version integer not null default 1,
+  schema_version integer not null default 2,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
--- Non-destructive V2/V3 column upgrades for existing V1 tables
+-- Non-destructive v2 column upgrades for existing v1 tables
+alter table public.expenses add column if not exists ledger_id text not null default 'local-default';
+alter table public.expenses add column if not exists type text not null default 'expense';
+alter table public.expenses add column if not exists account_id text not null default 'acc-octopus';
+alter table public.expenses add column if not exists to_account_id text;
+alter table public.expenses add column if not exists parent_id uuid references public.expenses(id) on delete set null;
+alter table public.expenses add column if not exists fx_rate numeric(14, 6);
+alter table public.expenses add column if not exists base_amount numeric(14, 2);
+alter table public.expenses add column if not exists category_id text not null default 'cat-other';
+alter table public.expenses add column if not exists subcategory_id text;
 alter table public.expenses add column if not exists image_hash text;
+alter table public.expenses add column if not exists perceptual_hash text;
+alter table public.expenses add column if not exists match_status text not null default 'unmatched';
+alter table public.expenses add column if not exists import_batch_id text;
 alter table public.expenses add column if not exists is_warranty boolean not null default false;
 alter table public.expenses add column if not exists warranty_months integer not null default 0;
 alter table public.expenses add column if not exists is_recurring boolean not null default false;
+alter table public.expenses add column if not exists version integer not null default 1;
+alter table public.expenses add column if not exists schema_version integer not null default 2;
 
 create index if not exists idx_expenses_user_date
   on public.expenses (user_id, transaction_date desc);
 
-create index if not exists idx_expenses_user_category
-  on public.expenses (user_id, category);
-
 create index if not exists idx_expenses_user_updated
-  on public.expenses (user_id, updated_at desc);
+  on public.expenses (user_id, updated_at desc, id);
+
+create index if not exists idx_expenses_user_account
+  on public.expenses (user_id, account_id, transaction_date desc);
 
 create or replace function public.set_updated_at()
 returns trigger
