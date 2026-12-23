@@ -7,7 +7,6 @@ import { SwRegister } from "@/components/pwa/SwRegister";
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  maximumScale: 1,
   viewportFit: "cover",
   themeColor: "#111113",
 };
@@ -15,8 +14,12 @@ export const viewport: Viewport = {
 export const metadata: Metadata = {
   title: "Slipbook — Local-First Receipt & Expense Ledger",
   description:
-    "Offline-ready local-first receipt scanner, bill importer, reconciliation, and personal expense ledger.",
+    "A local-first personal ledger where every transaction matches its proof. Offline PWA with PDF/photo scanning, monthly close, and full ZIP backup.",
   manifest: "/manifest.json",
+  icons: {
+    icon: "/icon-192x192.png",
+    apple: "/icon-192x192.png",
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",

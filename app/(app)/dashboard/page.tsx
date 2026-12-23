@@ -29,10 +29,17 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { db } from "@/lib/db/dexie";
+import { fetchAiEndpoint } from "@/lib/api-client";
 import { seedSampleExpenses } from "@/lib/sample-data";
 import { convertAmount } from "@/lib/exchange-rates";
 import { computeBudgetForecast } from "@/lib/budget-forecast";
 import { computeMonthlyCloseSummary } from "@/lib/monthly-close";
+import { TermTip } from "@/components/onboarding/TermTip";
+import { CoachCard } from "@/components/onboarding/CoachCard";
+import {
+  shouldShowBackupReminder,
+  shouldShowProgressCard,
+} from "@/lib/onboarding";
 import { detectSubscriptions } from "@/lib/subscriptions";
 import {
   downloadIcsReminders,
@@ -55,7 +62,14 @@ type Period = "month" | "30d" | "all";
 
 export default function DashboardPage() {
   const { t, lang } = useI18n();
-  const { primaryCurrency, rates, isOnline } = useLocalApp();
+  const {
+    primaryCurrency,
+    rates,
+    isOnline,
+    isOfflineFx,
+    activeLedgerId,
+    onboarding,
+  } = useLocalApp();
 
   const [period, setPeriod] = useState<Period>("month");
   const [digestType, setDigestType] = useState<"weekly" | "monthly">("weekly");
@@ -68,9 +82,14 @@ export default function DashboardPage() {
         db.expenses
           .orderBy("transaction_date")
           .reverse()
-          .filter((e) => !e.is_deleted)
+          .filter(
+            (e) =>
+              !e.is_deleted &&
+              (e.ledger_id || "local-default") === activeLedgerId &&
+              e.status !== "draft"
+          )
           .toArray(),
-      []
+      [activeLedgerId]
     ) ?? [];
 
   const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
@@ -329,21 +348,17 @@ export default function DashboardPage() {
         prevRows.reduce((s, e) => s + toPrimary(e, true), 0).toFixed(2)
       );
 
-      const res = await fetch("/api/ai/digest", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          summary: {
-            currency: primaryCurrency,
-            periodDays: days,
-            currentNetSpend: curTotal,
-            previousNetSpend: prevTotal,
-            transactionCount: curRows.length,
-            topCategory: categoryData[0] ?? null,
-          },
-          lang,
-          periodType: digestType,
-        }),
+      const res = await fetchAiEndpoint("/api/ai/digest", {
+        summary: {
+          currency: primaryCurrency,
+          periodDays: days,
+          currentNetSpend: curTotal,
+          previousNetSpend: prevTotal,
+          transactionCount: curRows.length,
+          topCategory: categoryData[0] ?? null,
+        },
+        lang,
+        periodType: digestType,
       });
       const json = await res.json();
       if (!res.ok || !json.success) {
@@ -435,10 +450,17 @@ export default function DashboardPage() {
           <h1 className="text-2xl font-semibold tracking-tight">
             {t.dashboard.title}
           </h1>
-          <p className="text-xs text-muted-foreground">
-            {lang === "en"
-              ? `Net spending in ${primaryCurrency} (refunds deducted, transfers excluded)`
-              : `净支出统计（${primaryCurrency} · 已扣减退款并排除转账）`}
+          <p className="text-xs text-muted-foreground flex items-center gap-1.5 flex-wrap">
+            <span>
+              {lang === "en"
+                ? `Net spending in ${primaryCurrency} (refunds deducted, transfers excluded)`
+                : `净支出统计（${primaryCurrency} · 已扣减退款并排除转账）`}
+            </span>
+            {isOfflineFx && (
+              <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
+                {lang === "en" ? "Offline FX est." : "离线估算汇率"}
+              </Badge>
+            )}
           </p>
         </div>
 
@@ -474,13 +496,64 @@ export default function DashboardPage() {
         </div>
       </div>
 
+      {/* L1 Progress Card (1-2 receipts) */}
+      <CoachCard
+        task="three_receipts"
+        when={shouldShowProgressCard(onboarding, {
+          realExpenseCount: allExpenses.length,
+        })}
+        title={
+          lang === "en"
+            ? `${3 - allExpenses.length} more receipt${3 - allExpenses.length > 1 ? "s" : ""} to unlock your weekly summary`
+            : `再记 ${3 - allExpenses.length} 笔，解锁「本周小结」`
+        }
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-mono tracking-widest text-sm">
+            {"●".repeat(Math.min(3, allExpenses.length))}
+            {"○".repeat(Math.max(0, 3 - allExpenses.length))}
+          </span>
+          <Button asChild size="sm" className="h-7 text-xs">
+            <Link href="/scan">{lang === "en" ? "Add Another" : "再记一笔"}</Link>
+          </Button>
+        </div>
+      </CoachCard>
+
+      {/* Monthly Backup Reminder (>= 20 receipts or 1st of month) */}
+      <CoachCard
+        task="first_backup"
+        when={shouldShowBackupReminder(onboarding, {
+          realExpenseCount: allExpenses.length,
+          dayOfMonth: new Date().getDate(),
+        })}
+        title={
+          lang === "en"
+            ? "Time to save a Full ZIP Backup"
+            : "建议现在导出一份全量 ZIP 备份（含小票原图）"
+        }
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-muted-foreground">
+            {lang === "en"
+              ? "Your ledger now holds valuable proof. Export a verified ZIP backup to keep it safe across devices."
+              : "你的账本已经积累了不少重要凭证，建议导出带校验清单的 ZIP 备份包留存。"}
+          </span>
+          <Button asChild size="sm" variant="outline" className="h-7 text-xs">
+            <Link href="/settings">
+              {lang === "en" ? "Backup Now →" : "去导出备份 →"}
+            </Link>
+          </Button>
+        </div>
+      </CoachCard>
+
       {/* Monthly Close Hero Card — Core Positioning */}
       <Card className="border-border bg-secondary/35 py-4 gap-2">
         <CardContent className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground inline-flex items-center">
                 {lang === "en" ? "Monthly Close" : "本月月结进度"}
+                <TermTip term="monthly_close" />
               </span>
               {currentClosure ? (
                 <Badge
@@ -492,11 +565,14 @@ export default function DashboardPage() {
                     : `已关账 · ${currentClosure.evidence_coverage_pct}% 有凭证`}
                 </Badge>
               ) : (
-                <Badge variant="outline" className="text-[10px]">
-                  {lang === "en"
-                    ? `${monthlyClose.evidenceCoveragePct}% with proof`
-                    : `凭证覆盖率 ${monthlyClose.evidenceCoveragePct}%`}
-                </Badge>
+                <span className="inline-flex items-center">
+                  <Badge variant="outline" className="text-[10px]">
+                    {lang === "en"
+                      ? `${monthlyClose.evidenceCoveragePct}% with proof`
+                      : `凭证覆盖率 ${monthlyClose.evidenceCoveragePct}%`}
+                  </Badge>
+                  <TermTip term="coverage" />
+                </span>
               )}
             </div>
             <p className="text-sm font-medium leading-snug">

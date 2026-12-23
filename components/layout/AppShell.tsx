@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   LayoutDashboard,
@@ -18,10 +18,19 @@ import {
   FileSpreadsheet,
   Sun,
   Moon,
+  HelpCircle,
+  Inbox,
+  Smartphone,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SlipbookLogo } from "@/components/brand/SlipbookLogo";
 import { db } from "@/lib/db/dexie";
+import {
+  dismissTaskCoach,
+  shouldShowInstallPrompt,
+} from "@/lib/onboarding";
+import { exitSandboxMode } from "@/lib/sample-data";
 import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 import { cn } from "@/lib/utils";
@@ -32,11 +41,23 @@ interface BeforeInstallPromptEvent extends Event {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const { lang, toggleLang } = useI18n();
-  const { isOnline, cloudSyncEnabled, userEmail, syncing } = useLocalApp();
+  const {
+    isOnline,
+    cloudSyncEnabled,
+    userEmail,
+    syncing,
+    isSandbox,
+    activeLedgerId,
+    onboarding,
+    isStandalonePwa,
+    isIOSDevice,
+  } = useLocalApp();
   const [installEvent, setInstallEvent] =
     useState<BeforeInstallPromptEvent | null>(null);
   const [darkMode, setDarkMode] = useState(false);
+  const [showExitSandboxChoice, setShowExitSandboxChoice] = useState(false);
 
   const pendingCount =
     useLiveQuery(
@@ -44,19 +65,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         db.expenses
           .filter(
             (e) =>
-              e.sync_status === "pending" || e.sync_status === "pending_extract"
+              (e.ledger_id || "local-default") === activeLedgerId &&
+              (e.sync_status === "pending" || e.sync_status === "pending_extract")
           )
           .count(),
-      []
+      [activeLedgerId]
     ) ?? 0;
 
   const draftCount =
     useLiveQuery(
       () =>
         db.expenses
-          .filter((e) => !e.is_deleted && e.status === "draft")
+          .filter(
+            (e) =>
+              !e.is_deleted &&
+              (e.ledger_id || "local-default") === activeLedgerId &&
+              e.status === "draft"
+          )
           .count(),
-      []
+      [activeLedgerId]
     ) ?? 0;
 
   useEffect(() => {
@@ -90,16 +117,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setInstallEvent(null);
   };
 
+  const handleExitSandbox = async (keepSamples: boolean) => {
+    await exitSandboxMode(keepSamples);
+    setShowExitSandboxChoice(false);
+    router.push("/dashboard");
+  };
+
+  const showSafariPrompt = shouldShowInstallPrompt(onboarding, {
+    isStandalone: isStandalonePwa,
+    isIOS: isIOSDevice,
+  });
+
   const desktopNav = [
     { href: "/dashboard", label: lang === "en" ? "Overview" : "看板", icon: LayoutDashboard },
     { href: "/scan", label: lang === "en" ? "Add" : "记一笔", icon: ScanLine },
-    { href: "/expenses", label: lang === "en" ? "History" : "账单", icon: ReceiptText, badge: draftCount },
+    { href: "/expenses", label: lang === "en" ? "History" : "账单", icon: ReceiptText },
+    { href: "/inbox", label: lang === "en" ? "Inbox" : "待确认", icon: Inbox, badge: draftCount },
     { href: "/assistant", label: lang === "en" ? "Ask" : "查账", icon: MessageSquareText },
     { href: "/insights", label: lang === "en" ? "Insights" : "洞察", icon: TrendingUp },
-    { href: "/reconcile", label: lang === "en" ? "Import" : "导入对账", icon: FileSpreadsheet },
+    { href: "/reconcile", label: lang === "en" ? "Close" : "月结对账", icon: FileSpreadsheet },
   ];
 
-  // Plain-language 5-tab mobile bar (no "对账" jargon occupying prime real estate)
+  // Clean 5-tab mobile bar
   const mobileNav = [
     { href: "/dashboard", label: lang === "en" ? "Home" : "看板", icon: LayoutDashboard },
     { href: "/expenses", label: lang === "en" ? "History" : "账单", icon: ReceiptText, badge: draftCount },
@@ -110,6 +149,89 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen bg-background text-foreground flex flex-col">
+      {/* Persistent Sandbox Mode Banner */}
+      {isSandbox && (
+        <div className="border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-950">
+          <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2">
+            <span className="font-medium">
+              {lang === "en"
+                ? "Sandbox · These 8 records are sample data and never touch your real ledger."
+                : "沙盒模式 · 这 8 笔是示例账单，不会进入你的真实账本。"}
+            </span>
+            {!showExitSandboxChoice ? (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setShowExitSandboxChoice(true)}
+                className="h-7 border-amber-400 bg-white text-xs text-amber-950 hover:bg-amber-100"
+              >
+                {lang === "en" ? "Exit Sandbox" : "退出沙盒"}
+              </Button>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  size="sm"
+                  onClick={() => void handleExitSandbox(false)}
+                  className="h-7 text-xs"
+                >
+                  {lang === "en"
+                    ? "Clear Samples & Start Real"
+                    : "清空示例，开始记真的"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleExitSandbox(true)}
+                  className="h-7 border-amber-400 bg-white text-xs text-amber-950"
+                >
+                  {lang === "en" ? "Keep These 8" : "保留这 8 笔"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setShowExitSandboxChoice(false)}
+                  className="h-7 text-xs"
+                >
+                  {lang === "en" ? "Cancel" : "取消"}
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* P0-2 iOS Safari 7-day storage eviction protection banner */}
+      {showSafariPrompt && (
+        <div className="border-b border-amber-200 bg-amber-50/70 px-4 py-2 text-xs text-amber-900">
+          <div className="mx-auto flex max-w-5xl items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Smartphone className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+              <span className="truncate">
+                {lang === "en"
+                  ? "iPhone tip: Add Slipbook to Home Screen so Safari won't clear local data after 7 inactive days."
+                  : "iPhone 提醒：点底部「分享 → 添加到主屏幕」，防止 Safari 7 天未访问清除本地账本。"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Link
+                href="/help#install"
+                className="font-semibold underline underline-offset-2"
+              >
+                {lang === "en" ? "How?" : "查看步骤"}
+              </Link>
+              <button
+                type="button"
+                onClick={() => dismissTaskCoach("install_pwa")}
+                aria-label="Dismiss"
+                className="text-amber-800 hover:text-amber-950"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <header className="sticky top-0 z-40 border-b border-border/70 bg-card/85 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
           <Link
@@ -148,6 +270,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </nav>
 
           <div className="flex items-center gap-1">
+            {draftCount > 0 && (
+              <Link
+                href="/inbox"
+                className="md:hidden inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800"
+              >
+                <Inbox className="h-3 w-3" />
+                {draftCount}
+              </Link>
+            )}
+
             {!isOnline ? (
               <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-800">
                 <WifiOff className="h-3 w-3" />
@@ -191,6 +323,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </span>
               </Button>
             )}
+
+            <Link
+              href="/help"
+              className={cn(
+                "inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors",
+                pathname === "/help"
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:bg-secondary hover:text-foreground"
+              )}
+              title={lang === "en" ? "3-Minute Guide & Help" : "新手指南与帮助"}
+            >
+              <HelpCircle className="h-4 w-4" />
+            </Link>
 
             <Button
               variant="ghost"

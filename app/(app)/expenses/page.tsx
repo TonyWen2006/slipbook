@@ -59,7 +59,8 @@ import { cn } from "@/lib/utils";
 
 export default function ExpensesPage() {
   const { t, lang } = useI18n();
-  const { cloudSyncEnabled, isOnline, userId, triggerSync } = useLocalApp();
+  const { cloudSyncEnabled, isOnline, userId, triggerSync, activeLedgerId } =
+    useLocalApp();
 
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("all");
@@ -82,9 +83,13 @@ export default function ExpensesPage() {
         db.expenses
           .orderBy("transaction_date")
           .reverse()
-          .filter((e) => !e.is_deleted)
+          .filter(
+            (e) =>
+              !e.is_deleted &&
+              (e.ledger_id || "local-default") === activeLedgerId
+          )
           .toArray(),
-      []
+      [activeLedgerId]
     ) ?? [];
   const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
   const accountMap = useMemo(

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { extractJsonString, resolveVisionProvider } from "@/lib/ai-provider";
-import { verifyApiToken } from "@/lib/api-token";
+import { verifyApiToken, verifySameOrigin } from "@/lib/api-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 import {
   BatchReceiptExtractionSchema,
@@ -42,7 +42,7 @@ export async function POST(request: Request) {
     if (rateLimited) return rateLimited;
 
     const token = request.headers.get("x-rt-token");
-    if (!verifyApiToken(token)) {
+    if (!verifySameOrigin(request) || !verifyApiToken(token)) {
       return NextResponse.json(
         { success: false, error: "Invalid or expired request token. Please refresh." },
         { status: 403 }

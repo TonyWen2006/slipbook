@@ -1,6 +1,7 @@
 "use client";
 
 import JSZip from "jszip";
+import { z } from "zod";
 import { db, ensureSeedData, type LocalReceiptImage } from "@/lib/db/dexie";
 import { downloadBlob } from "@/lib/export-utils";
 import type {
@@ -14,6 +15,8 @@ import type {
 } from "@/lib/types/expense";
 
 export const FULL_BACKUP_SCHEMA_VERSION = 2;
+const MAX_ZIP_ENTRIES = 5000;
+const MAX_UNCOMPRESSED_BYTES = 250 * 1024 * 1024; // 250 MB safety cap against ZIP bombs
 
 export interface BackupImageEntry {
   id: string;
@@ -27,6 +30,7 @@ export interface BackupImageEntry {
 export interface FullBackupManifest {
   app: "Slipbook";
   schema_version: number;
+  hash_algo: "sha256";
   exported_at: string;
   data_sha256: string;
   counts: {
@@ -61,6 +65,7 @@ export interface InspectedArchive {
   data: FullBackupDataPayload;
   zip: JSZip;
   checksumValid: boolean;
+  invalidRowsSkipped: number;
 }
 
 export interface RestoreSummary {
@@ -70,27 +75,101 @@ export interface RestoreSummary {
   imagesDeduplicated: number;
   accountsRestored: number;
   rulesRestored: number;
+  invalidRowsSkipped: number;
 }
 
+// Strict structural validators for untrusted backup JSON
+const BackupExpenseSchema = z
+  .object({
+    id: z.string().min(1),
+    merchant_name: z.string(),
+    transaction_date: z.string().min(4),
+    total_amount: z.coerce.number().finite().min(0),
+    currency: z.string().min(2),
+    category: z.string().min(1),
+  })
+  .passthrough();
+
+const BackupDataSchema = z.object({
+  expenses: z.array(z.unknown()).default([]),
+  accounts: z.array(z.record(z.string(), z.unknown())).default([]),
+  categories: z.array(z.record(z.string(), z.unknown())).default([]),
+  rules: z.array(z.record(z.string(), z.unknown())).default([]),
+  budgets: z.array(z.record(z.string(), z.unknown())).default([]),
+  statement_txns: z.array(z.record(z.string(), z.unknown())).default([]),
+  monthly_closures: z.array(z.record(z.string(), z.unknown())).default([]),
+  settings: z
+    .object({
+      primaryCurrency: z.string().nullable().optional(),
+      lang: z.string().nullable().optional(),
+    })
+    .default({}),
+});
+
+/**
+ * Computes genuine SHA-256 hex digest using Web Crypto API.
+ * Fails closed instead of silently downgrading to a weak hash.
+ */
 export async function sha256Text(text: string): Promise<string> {
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    throw new Error(
+      "Web Crypto SHA-256 is unavailable in this environment (HTTPS required)."
+    );
+  }
   const bytes = new TextEncoder().encode(text);
-  if (typeof crypto !== "undefined" && crypto.subtle) {
-    const hash = await crypto.subtle.digest("SHA-256", bytes);
-    return Array.from(new Uint8Array(hash))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-  }
-  // Deterministic fallback for non-secure test contexts
-  let h = 2166136261;
-  for (let i = 0; i < bytes.length; i++) {
-    h ^= bytes[i];
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0).toString(16).padStart(8, "0");
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hash))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 /**
- * Pure helper: builds manifest + checksum for a full backup payload.
+ * Pure helper: validates parsed backup JSON with Zod and separates valid vs malformed rows.
+ */
+export function sanitizeBackupPayload(raw: unknown): {
+  data: FullBackupDataPayload;
+  invalidRowsSkipped: number;
+} {
+  const top = BackupDataSchema.safeParse(raw);
+  if (!top.success) {
+    throw new Error("Backup data.json does not match Slipbook schema.");
+  }
+
+  let invalidRowsSkipped = 0;
+  const validExpenses: Expense[] = [];
+  for (const row of top.data.expenses) {
+    const res = BackupExpenseSchema.safeParse(row);
+    if (res.success) {
+      const r = res.data as Record<string, unknown>;
+      validExpenses.push({
+        ...(r as unknown as Expense),
+        items: Array.isArray(r.items) ? (r.items as Expense["items"]) : [],
+        notes: typeof r.notes === "string" ? r.notes : "",
+        tags: Array.isArray(r.tags) ? (r.tags as string[]) : [],
+        status: r.status === "draft" ? "draft" : "confirmed",
+      });
+    } else {
+      invalidRowsSkipped++;
+    }
+  }
+
+  return {
+    data: {
+      expenses: validExpenses,
+      accounts: top.data.accounts as unknown as Account[],
+      categories: top.data.categories as unknown as CategoryRecord[],
+      rules: top.data.rules as unknown as RuleRecord[],
+      budgets: top.data.budgets as unknown as BudgetRecord[],
+      statement_txns: top.data.statement_txns as unknown as StatementTxn[],
+      monthly_closures: top.data.monthly_closures as unknown as MonthlyClosure[],
+      settings: top.data.settings,
+    },
+    invalidRowsSkipped,
+  };
+}
+
+/**
+ * Pure helper: builds manifest + genuine SHA-256 checksum for a full backup payload.
  */
 export async function buildBackupManifest(
   data: FullBackupDataPayload,
@@ -102,6 +181,7 @@ export async function buildBackupManifest(
   const manifest: FullBackupManifest = {
     app: "Slipbook",
     schema_version: FULL_BACKUP_SCHEMA_VERSION,
+    hash_algo: "sha256",
     exported_at: new Date().toISOString(),
     data_sha256,
     counts: {
@@ -120,13 +200,6 @@ export async function buildBackupManifest(
   return { dataJson, manifest };
 }
 
-/**
- * Exports a complete, self-contained Slipbook archive ZIP:
- * - manifest.json (schema version, counts, SHA-256 integrity hash, image index)
- * - data.json (all Dexie tables + settings)
- * - images/<id>.<ext> (full receipt blobs)
- * - thumbnails/<id>.webp (thumbnail blobs when present)
- */
 export async function exportFullArchiveZip(): Promise<FullBackupManifest> {
   const [
     expenses,
@@ -138,7 +211,9 @@ export async function exportFullArchiveZip(): Promise<FullBackupManifest> {
     monthly_closures,
     images,
   ] = await Promise.all([
-    db.expenses.filter((e) => !e.is_deleted).toArray(),
+    db.expenses
+      .filter((e) => !e.is_deleted && (e.ledger_id || "local-default") !== "sandbox")
+      .toArray(),
     db.accounts.toArray(),
     db.categories.toArray(),
     db.rules.toArray(),
@@ -159,7 +234,7 @@ export async function exportFullArchiveZip(): Promise<FullBackupManifest> {
     settings: {
       primaryCurrency:
         typeof window !== "undefined"
-          ? localStorage.getItem("rt_primary_currency")
+          ? localStorage.getItem("rt_primary_currency_v2")
           : null,
       lang:
         typeof window !== "undefined" ? localStorage.getItem("rt_lang") : null,
@@ -207,61 +282,72 @@ export async function exportFullArchiveZip(): Promise<FullBackupManifest> {
   return manifest;
 }
 
-/**
- * Inspects a ZIP backup (or legacy JSON expense array) before restoring,
- * verifying manifest integrity and returning preview counts.
- */
 export async function inspectBackupFile(file: File): Promise<InspectedArchive> {
+  if (file.size > MAX_UNCOMPRESSED_BYTES) {
+    throw new Error("Backup file exceeds the 250 MB safety limit.");
+  }
+
   if (file.name.toLowerCase().endsWith(".json")) {
     const raw = await file.text();
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) {
       throw new Error("Invalid JSON backup file.");
     }
-    const data: FullBackupDataPayload = {
-      expenses: parsed as Expense[],
-      accounts: [],
-      categories: [],
-      rules: [],
-      budgets: [],
-      statement_txns: [],
-      monthly_closures: [],
-      settings: {},
-    };
+    const { data, invalidRowsSkipped } = sanitizeBackupPayload({
+      expenses: parsed,
+    });
     const { manifest } = await buildBackupManifest(data, []);
-    return { manifest, data, zip: new JSZip(), checksumValid: true };
+    return {
+      manifest,
+      data,
+      zip: new JSZip(),
+      checksumValid: true,
+      invalidRowsSkipped,
+    };
   }
 
   const zip = await JSZip.loadAsync(file);
+  const entryNames = Object.keys(zip.files);
+  if (entryNames.length > MAX_ZIP_ENTRIES) {
+    throw new Error(`Archive has too many files (limit ${MAX_ZIP_ENTRIES}).`);
+  }
+
   const manifestFile = zip.file("manifest.json");
   const dataFile = zip.file("data.json");
   if (!manifestFile || !dataFile) {
-    throw new Error("Invalid Slipbook archive: missing manifest.json or data.json.");
+    throw new Error(
+      "Invalid Slipbook archive: missing manifest.json or data.json."
+    );
   }
 
-  const manifest = JSON.parse(await manifestFile.async("text")) as FullBackupManifest;
+  const manifest = JSON.parse(
+    await manifestFile.async("text")
+  ) as FullBackupManifest;
   const dataJson = await dataFile.async("text");
+
+  if (dataJson.length > MAX_UNCOMPRESSED_BYTES) {
+    throw new Error("Uncompressed data.json exceeds safety limit.");
+  }
+
   const computedHash = await sha256Text(dataJson);
   const checksumValid =
-    !manifest.data_sha256 || manifest.data_sha256 === computedHash;
+    Boolean(manifest.data_sha256) && manifest.data_sha256 === computedHash;
 
-  const data = JSON.parse(dataJson) as FullBackupDataPayload;
-  return { manifest, data, zip, checksumValid };
+  const { data, invalidRowsSkipped } = sanitizeBackupPayload(
+    JSON.parse(dataJson)
+  );
+  return { manifest, data, zip, checksumValid, invalidRowsSkipped };
 }
 
-/**
- * Restores an inspected archive into Dexie using either:
- * - "merge": deduplicates receipt images by SHA-256 and merges all tables non-destructively
- * - "replace": clears existing tables first and restores the full snapshot cleanly
- */
 export async function restoreFullArchive(
   archive: InspectedArchive,
   mode: "merge" | "replace",
   cloudSyncEnabled = false
 ): Promise<RestoreSummary> {
-  const { manifest, data, zip } = archive;
+  const { manifest, data, zip, invalidRowsSkipped } = archive;
 
   if (mode === "replace") {
+    // Clear ALL 12 tables so stale conflicts, cache, reports, or sync queue never pollute restored state
     await db.transaction(
       "rw",
       [
@@ -273,31 +359,40 @@ export async function restoreFullArchive(
         db.budgets,
         db.statement_txns,
         db.monthly_closures,
+        db.sync_conflicts,
+        db.extraction_cache,
+        db.reports,
+        db.sync_queue,
       ],
       async () => {
-        await db.expenses.clear();
-        await db.receipt_images.clear();
-        await db.accounts.clear();
-        await db.categories.clear();
-        await db.rules.clear();
-        await db.budgets.clear();
-        await db.statement_txns.clear();
-        await db.monthly_closures.clear();
+        await Promise.all([
+          db.expenses.clear(),
+          db.receipt_images.clear(),
+          db.accounts.clear(),
+          db.categories.clear(),
+          db.rules.clear(),
+          db.budgets.clear(),
+          db.statement_txns.clear(),
+          db.monthly_closures.clear(),
+          db.sync_conflicts.clear(),
+          db.extraction_cache.clear(),
+          db.reports.clear(),
+          db.sync_queue.clear(),
+        ]);
       }
     );
   }
 
-  // Build SHA-256 -> existing image id map for deduplication during merge
   const existingImages = await db.receipt_images.toArray();
   const shaToExistingId = new Map<string, string>();
   for (const img of existingImages) {
     if (img.sha256) shaToExistingId.set(img.sha256, img.id);
   }
 
-  // Track remapped image IDs when an incoming image duplicates an existing SHA-256
   const remappedImageIds = new Map<string, string>();
   let imagesRestored = 0;
   let imagesDeduplicated = 0;
+  let totalImageBytes = 0;
 
   for (const entry of manifest.images ?? []) {
     if (mode === "merge" && entry.sha256 && shaToExistingId.has(entry.sha256)) {
@@ -309,6 +404,10 @@ export async function restoreFullArchive(
     const zipEntry = zip.file(entry.file);
     if (!zipEntry) continue;
     const rawBytes = await zipEntry.async("arraybuffer");
+    totalImageBytes += rawBytes.byteLength;
+    if (totalImageBytes > MAX_UNCOMPRESSED_BYTES) {
+      throw new Error("Extracted images exceeded 250 MB safety cap.");
+    }
     const blob = new Blob([rawBytes], { type: entry.mime_type || "image/webp" });
 
     let thumbnail_blob: Blob | undefined;
@@ -337,6 +436,7 @@ export async function restoreFullArchive(
   const normalizedExpenses = (data.expenses ?? []).map((exp) => ({
     ...exp,
     id: exp.id || crypto.randomUUID(),
+    ledger_id: exp.ledger_id || "local-default",
     local_image_id: exp.local_image_id
       ? remappedImageIds.get(exp.local_image_id) ?? exp.local_image_id
       : null,
@@ -347,30 +447,18 @@ export async function restoreFullArchive(
   if (normalizedExpenses.length > 0) {
     await db.expenses.bulkPut(normalizedExpenses);
   }
-  if (data.accounts?.length) {
-    await db.accounts.bulkPut(data.accounts);
-  }
-  if (data.categories?.length) {
-    await db.categories.bulkPut(data.categories);
-  }
-  if (data.rules?.length) {
-    await db.rules.bulkPut(data.rules);
-  }
-  if (data.budgets?.length) {
-    await db.budgets.bulkPut(data.budgets);
-  }
-  if (data.statement_txns?.length) {
-    await db.statement_txns.bulkPut(data.statement_txns);
-  }
-  if (data.monthly_closures?.length) {
-    await db.monthly_closures.bulkPut(data.monthly_closures);
-  }
+  if (data.accounts?.length) await db.accounts.bulkPut(data.accounts);
+  if (data.categories?.length) await db.categories.bulkPut(data.categories);
+  if (data.rules?.length) await db.rules.bulkPut(data.rules);
+  if (data.budgets?.length) await db.budgets.bulkPut(data.budgets);
+  if (data.statement_txns?.length) await db.statement_txns.bulkPut(data.statement_txns);
+  if (data.monthly_closures?.length) await db.monthly_closures.bulkPut(data.monthly_closures);
 
   await ensureSeedData();
 
   if (typeof window !== "undefined" && data.settings) {
     if (data.settings.primaryCurrency) {
-      localStorage.setItem("rt_primary_currency", data.settings.primaryCurrency);
+      localStorage.setItem("rt_primary_currency_v2", data.settings.primaryCurrency);
     }
     if (data.settings.lang) {
       localStorage.setItem("rt_lang", data.settings.lang);
@@ -384,5 +472,6 @@ export async function restoreFullArchive(
     imagesDeduplicated,
     accountsRestored: data.accounts?.length ?? 0,
     rulesRestored: data.rules?.length ?? 0,
+    invalidRowsSkipped,
   };
 }

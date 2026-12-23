@@ -50,7 +50,7 @@
       "files": [
         {
           "name": "receipt",
-          "accept": ["image/*"]
+          "accept": ["image/*", "application/pdf", ".pdf"]
         }
       ]
     }

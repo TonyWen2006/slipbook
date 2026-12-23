@@ -52,6 +52,10 @@ import {
   restoreFullArchive,
   type InspectedArchive,
 } from "@/lib/full-backup";
+import { downloadBlob } from "@/lib/export-utils";
+import { TermTip } from "@/components/onboarding/TermTip";
+import { getOnboardEvents, markTaskDone } from "@/lib/onboarding";
+import { clearAllSampleData } from "@/lib/sample-data";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import {
   CATEGORY_COLORS,
@@ -77,16 +81,25 @@ export default function SettingsPage() {
     setPrimaryCurrency,
     rates,
     ratesDate,
+    isOfflineFx,
     syncing,
     lastSyncedAt,
     triggerSync,
     refreshRates,
+    activeLedgerId,
   } = useLocalApp();
 
   const expenses =
     useLiveQuery(
-      () => db.expenses.filter((e) => !e.is_deleted).toArray(),
-      []
+      () =>
+        db.expenses
+          .filter(
+            (e) =>
+              !e.is_deleted &&
+              (e.ledger_id || "local-default") === activeLedgerId
+          )
+          .toArray(),
+      [activeLedgerId]
     ) ?? [];
   const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
   const accounts =
@@ -279,6 +292,7 @@ export default function SettingsPage() {
     setRestoreNotice(null);
     try {
       const manifest = await exportFullArchiveZip();
+      markTaskDone("first_backup");
       setRestoreNotice(
         lang === "en"
           ? `Exported full archive: ${manifest.counts.expenses} expenses & ${manifest.counts.images} receipt images.`
@@ -353,16 +367,41 @@ export default function SettingsPage() {
 
   return (
     <div className="mx-auto max-w-2xl space-y-6">
-      <div className="space-y-1">
-        <h1 className="text-2xl font-semibold tracking-tight">
-          {lang === "en" ? "Settings & Ledger" : "设置与账本管理"}
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          {lang === "en"
-            ? "Accounts, 2-level categories, auto-rules, budgets, local storage, and optional cloud sync."
-            : "账户管理、两级自定义分类、自动分类规则、预算预测与本地/云同步设置。"}
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-semibold tracking-tight">
+            {lang === "en" ? "Settings & Ledger" : "设置与账本管理"}
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            {lang === "en"
+              ? "Accounts, 2-level categories, auto-rules, budgets, local storage, and optional cloud sync."
+              : "账户管理、两级自定义分类、自动分类规则、预算预测与本地/云同步设置。"}
+          </p>
+        </div>
+        <Button asChild size="sm" variant="outline" className="h-8 text-xs">
+          <Link href="/help">
+            {lang === "en"
+              ? "New here? 3-minute guide →"
+              : "第一次用？看 3 分钟上手 →"}
+          </Link>
+        </Button>
       </div>
+
+      {/* P0-2 Persistent Storage Warning when browser has NOT granted persistent storage */}
+      {!storagePersisted && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50/70 px-4 py-3 text-xs text-amber-950 space-y-1">
+          <p className="font-semibold">
+            {lang === "en"
+              ? "Browser persistent storage is not granted yet"
+              : "浏览器尚未授予「防清理持久化存储」权限"}
+          </p>
+          <p className="text-amber-900/90 leading-relaxed">
+            {lang === "en"
+              ? "On iPhone Safari, website storage can be cleared after 7 inactive days unless you add Slipbook to your Home Screen. Please install to Home Screen and export a Full ZIP Backup monthly."
+              : "iPhone Safari 如果连续 7 天未打开，可能会清理普通网页的本地数据。建议点底部「分享 → 添加到主屏幕」，并每月导出一份完整 ZIP 备份。"}
+          </p>
+        </div>
+      )}
 
       {/* 1. Accounts Manager */}
       <Card className="border-border shadow-none">
@@ -648,8 +687,8 @@ export default function SettingsPage() {
           </CardTitle>
           <CardDescription>
             {lang === "en"
-              ? `Rates date: ${ratesDate}`
-              : `汇率日期：${ratesDate}（新记账单自动锁定历史汇率）`}
+              ? `Rates date: ${ratesDate}${isOfflineFx ? " (offline estimate)" : ""}`
+              : `汇率日期：${ratesDate}${isOfflineFx ? "（离线估算汇率）" : "（新记账单自动锁定历史汇率）"}`}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -696,6 +735,7 @@ export default function SettingsPage() {
               <HardDrive className="h-4 w-4" />
             )}
             {lang === "en" ? "Local Storage, Sync & Backup" : "本地存储占用、云同步与安全备份"}
+            <TermTip term="local_first" />
           </CardTitle>
           <CardDescription>
             {expenses.length} {lang === "en" ? "records" : "笔账单"} ·{" "}
@@ -970,6 +1010,35 @@ export default function SettingsPage() {
                     className="gap-1.5 text-xs"
                   >
                     {lang === "en" ? "Clean Unused Image Cache" : "清理闲置图片缓存"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={async () => {
+                      const n = await clearAllSampleData();
+                      setCleanupNotice(
+                        lang === "en"
+                          ? `Cleared ${n} sample records.`
+                          : `已清理 ${n} 笔示例数据。`
+                      );
+                    }}
+                    className="gap-1.5 text-xs"
+                  >
+                    {lang === "en" ? "Clear Sample Data" : "清理所有示例数据"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      const events = getOnboardEvents();
+                      const blob = new Blob([JSON.stringify(events, null, 2)], {
+                        type: "application/json",
+                      });
+                      downloadBlob(blob, "slipbook-diagnostics.json");
+                    }}
+                    className="gap-1.5 text-xs"
+                  >
+                    {lang === "en" ? "Export Diagnostics" : "导出诊断日志"}
                   </Button>
                   <Button
                     size="sm"

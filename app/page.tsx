@@ -1,22 +1,19 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import {
-  Camera,
-  HardDrive,
-  PieChart,
-  ArrowRight,
-  Loader2,
-} from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Camera, FileSpreadsheet, Eye, ArrowRight, ShieldCheck } from "lucide-react";
 import { SlipbookLogo } from "@/components/brand/SlipbookLogo";
 import { db } from "@/lib/db/dexie";
-import { seedSampleExpenses } from "@/lib/sample-data";
+import {
+  loadOnboardingState,
+  logOnboardEvent,
+  markTaskDone,
+  shouldShowWelcome,
+} from "@/lib/onboarding";
+import { REAL_LEDGER_ID, seedSampleExpenses } from "@/lib/sample-data";
 import { useI18n } from "@/lib/i18n";
-
-const WELCOMED_KEY = "slipbook_welcomed_v1";
 
 export default function WelcomePage() {
   const router = useRouter();
@@ -25,142 +22,207 @@ export default function WelcomePage() {
   const [seeding, setSeeding] = useState(false);
 
   useEffect(() => {
-    const checkReturning = async () => {
-      try {
-        const welcomed = localStorage.getItem(WELCOMED_KEY) === "1";
-        const count = await db.expenses.count();
-        if (welcomed || count > 0) {
-          router.replace("/dashboard");
-          return;
-        }
-      } catch {
-        // stay on welcome
-      } finally {
-        setChecking(false);
+    let cancelled = false;
+    (async () => {
+      const state = loadOnboardingState();
+      const realCount = await db.expenses
+        .filter(
+          (e) =>
+            !e.is_deleted && (e.ledger_id || REAL_LEDGER_ID) === REAL_LEDGER_ID
+        )
+        .count();
+
+      if (cancelled) return;
+      if (!shouldShowWelcome(state, { realExpenseCount: realCount })) {
+        router.replace("/dashboard");
+        return;
       }
+      logOnboardEvent("welcome_view");
+      setChecking(false);
+    })();
+    return () => {
+      cancelled = true;
     };
-    void checkReturning();
   }, [router]);
 
-  const handleStartBlank = () => {
-    localStorage.setItem(WELCOMED_KEY, "1");
-    router.push("/dashboard");
+  const handlePickScan = () => {
+    logOnboardEvent("path_pick", { path: "scan" });
+    router.push("/scan");
   };
 
-  const handleStartWithSamples = async () => {
+  const handlePickImport = () => {
+    logOnboardEvent("path_pick", { path: "import" });
+    router.push("/reconcile");
+  };
+
+  const handlePickSandbox = async () => {
     setSeeding(true);
+    logOnboardEvent("path_pick", { path: "sandbox" });
     try {
       await seedSampleExpenses();
-      localStorage.setItem(WELCOMED_KEY, "1");
       router.push("/dashboard");
     } finally {
       setSeeding(false);
     }
   };
 
+  const handleSkipToDashboard = () => {
+    markTaskDone("first_receipt");
+    router.push("/dashboard");
+  };
+
   if (checking) {
-    return <div className="min-h-screen bg-background" />;
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background">
+        <SlipbookLogo size="lg" />
+      </div>
+    );
   }
 
-  const highlights = [
-    {
-      icon: Camera,
-      title: lang === "en" ? "Snap or Upload" : "拍小票 / 传截图",
-      desc:
-        lang === "en"
-          ? "Read paper receipts or multi-row Octopus / Alipay screenshots in seconds."
-          : "支持单张纸质小票，也支持八达通、支付宝等长账单截图一次批量录入。",
-    },
-    {
-      icon: HardDrive,
-      title: lang === "en" ? "Private & Local First" : "免登录，数据存在你本地",
-      desc:
-        lang === "en"
-          ? "Works offline right away with no sign-up. Optional cloud sync only when you want it."
-          : "无需注册账号，所有记录默认只保存在你的设备浏览器中，断网也能记账。",
-    },
-    {
-      icon: PieChart,
-      title: lang === "en" ? "Clear Spending Overview" : "一眼看清钱花在哪",
-      desc:
-        lang === "en"
-          ? "Multi-currency totals, category breakdown, and plain-language expense lookup."
-          : "自动汇总多币种支出、分类占比、预算进度，并支持直接用中文提问查账。",
-    },
-  ];
-
   return (
-    <div className="min-h-screen bg-background text-foreground flex flex-col">
-      <header className="mx-auto flex h-16 w-full max-w-4xl items-center justify-between px-5">
-        <div className="flex items-center gap-2.5 font-semibold tracking-tight">
+    <div className="min-h-screen bg-background flex flex-col">
+      <header className="mx-auto flex w-full max-w-2xl items-center justify-between px-5 py-5">
+        <div className="flex items-center gap-2.5">
           <SlipbookLogo size="md" />
-          <span>Slipbook</span>
+          <span className="text-base font-semibold tracking-tight">Slipbook</span>
         </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={toggleLang}
-          className="h-8 rounded-full px-3 text-xs text-muted-foreground"
-        >
-          {lang === "en" ? "中文" : "EN"}
-        </Button>
+        <div className="flex items-center gap-3">
+          <Link
+            href="/help"
+            className="text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+          >
+            {lang === "en" ? "Guide" : "新手指南"}
+          </Link>
+          <button
+            type="button"
+            onClick={toggleLang}
+            className="rounded-lg px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+          >
+            {lang === "zh" ? "EN" : "中文"}
+          </button>
+        </div>
       </header>
 
-      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center px-5 py-10 space-y-10">
-        <div className="space-y-4 text-center">
-          <div className="inline-flex justify-center">
-            <SlipbookLogo size="lg" />
+      <main className="mx-auto flex flex-1 w-full max-w-lg flex-col justify-center px-5 pb-14">
+        <div className="space-y-8">
+          {/* Headline */}
+          <div className="space-y-3 text-center">
+            <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight leading-snug">
+              {lang === "en"
+                ? "Snap it now, know what's missing at month-end."
+                : "拍一张小票，月底知道哪几笔没留票。"}
+            </h1>
+            <p className="text-sm text-muted-foreground">
+              {lang === "en"
+                ? "No sign-up required · Everything stays on your device."
+                : "不用注册 · 数据只存在你的设备里"}
+            </p>
           </div>
-          <h1 className="text-3xl sm:text-4xl font-bold tracking-tight">
-            {lang === "en"
-              ? "Your quiet, local-first receipt ledger."
-              : "拍一张小票，清清楚楚记好每一笔账。"}
-          </h1>
-          <p className="mx-auto max-w-lg text-sm sm:text-base text-muted-foreground leading-relaxed">
-            {lang === "en"
-              ? "Slipbook turns receipts and payment screenshots into a clean expense book stored right on your device — no account required."
-              : "Slipbook 是免登录的本地票据账本：打开就能用，数据只留在你的设备里，随时拍小票、导账单、查支出。"}
-          </p>
 
-          <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-3">
-            <Button
-              size="lg"
-              onClick={handleStartBlank}
-              className="w-full sm:w-auto h-11 rounded-xl px-6 gap-2 text-sm"
+          {/* 3-Path Interactive Chooser */}
+          <div className="divide-y divide-border rounded-2xl border border-border bg-card overflow-hidden shadow-xs">
+            <button
+              type="button"
+              onClick={handlePickScan}
+              className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-secondary/60"
             >
-              {lang === "en" ? "Start Using Slipbook" : "直接开始记账"}
-              <ArrowRight className="h-4 w-4" />
-            </Button>
-            <Button
-              size="lg"
-              variant="outline"
-              onClick={() => void handleStartWithSamples()}
-              disabled={seeding}
-              className="w-full sm:w-auto h-11 rounded-xl px-6 gap-2 text-sm"
-            >
-              {seeding && <Loader2 className="h-4 w-4 animate-spin" />}
-              {lang === "en" ? "Try with Sample Data" : "先加载示例账单体验"}
-            </Button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          {highlights.map((item) => {
-            const Icon = item.icon;
-            return (
-              <Card key={item.title} className="py-5">
-                <CardContent className="space-y-2.5">
-                  <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-secondary text-foreground">
-                    <Icon className="h-4 w-4" />
-                  </span>
-                  <h2 className="text-sm font-semibold">{item.title}</h2>
-                  <p className="text-xs text-muted-foreground leading-relaxed">
-                    {item.desc}
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-foreground text-background">
+                  <Camera className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold">
+                    {lang === "en"
+                      ? "I've got a receipt — snap it"
+                      : "我手上就有小票，先拍一张"}
                   </p>
-                </CardContent>
-              </Card>
-            );
-          })}
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    {lang === "en"
+                      ? "60-second guided first entry · supports photos & PDF"
+                      : "60 秒完成第一笔记账 · 支持拍照、截图或电子发票 PDF"}
+                  </p>
+                </div>
+              </div>
+              <ArrowRight className="h-4 w-4 text-muted-foreground shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handlePickImport}
+              className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-secondary/60"
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-secondary text-foreground">
+                  <FileSpreadsheet className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold">
+                    {lang === "en"
+                      ? "I have a statement to import"
+                      : "我有支付宝 / 微信 / 银行账单要整理"}
+                  </p>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    {lang === "en"
+                      ? "Import CSV or bank PDF eStatement to spot missing receipts"
+                      : "导入 CSV 或香港银行 PDF 月结单，自动核对缺票与差额"}
+                  </p>
+                </div>
+              </div>
+              <ArrowRight className="h-4 w-4 text-muted-foreground shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              disabled={seeding}
+              onClick={() => void handlePickSandbox()}
+              className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-secondary/60 disabled:opacity-60"
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-secondary text-foreground">
+                  <Eye className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold">
+                    {seeding
+                      ? lang === "en"
+                        ? "Opening sandbox..."
+                        : "正在进入沙盒..."
+                      : lang === "en"
+                        ? "Just show me around"
+                        : "先看看它长什么样"}
+                  </p>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    {lang === "en"
+                      ? "Isolated sandbox with 8 sample records — never touches your real ledger"
+                      : "独立沙盒体验 8 笔示例账单，绝不污染真实账本，随时一键清空"}
+                  </p>
+                </div>
+              </div>
+              <ArrowRight className="h-4 w-4 text-muted-foreground shrink-0" />
+            </button>
+          </div>
+
+          {/* Skip + Privacy Assurance */}
+          <div className="space-y-3 text-center">
+            <button
+              type="button"
+              onClick={handleSkipToDashboard}
+              className="text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+            >
+              {lang === "en"
+                ? "Already have data? Go straight to Dashboard →"
+                : "已经有数据？直接进看板 →"}
+            </button>
+
+            <p className="inline-flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {lang === "en"
+                  ? "Privacy: Nothing leaves your device unless you turn on cloud sync."
+                  : "关于隐私：数据不会上传，除非你自己开启云同步。"}
+              </span>
+            </p>
+          </div>
         </div>
       </main>
     </div>

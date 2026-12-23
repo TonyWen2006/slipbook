@@ -1,7 +1,15 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
+import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
+import { CoachCard, TaskChecklist } from "@/components/onboarding/CoachCard";
+import { TermTip } from "@/components/onboarding/TermTip";
+import {
+  markTaskDone,
+  shouldShowCloseCoach,
+  shouldShowImportChecklist,
+} from "@/lib/onboarding";
 import {
   Upload,
   CheckCircle2,
@@ -58,7 +66,14 @@ import { useLocalApp } from "@/lib/local-mode";
 
 export default function ReconcilePage() {
   const { lang } = useI18n();
-  const { primaryCurrency, rates, userId, cloudSyncEnabled } = useLocalApp();
+  const {
+    primaryCurrency,
+    rates,
+    userId,
+    cloudSyncEnabled,
+    activeLedgerId,
+    onboarding,
+  } = useLocalApp();
 
   const defaultMonth = useMemo(() => {
     const now = new Date();
@@ -72,8 +87,15 @@ export default function ReconcilePage() {
     [];
   const expenses =
     useLiveQuery(
-      () => db.expenses.filter((e) => !e.is_deleted).toArray(),
-      []
+      () =>
+        db.expenses
+          .filter(
+            (e) =>
+              !e.is_deleted &&
+              (e.ledger_id || "local-default") === activeLedgerId
+          )
+          .toArray(),
+      [activeLedgerId]
     ) ?? [];
   const statementTxns =
     useLiveQuery(
@@ -293,6 +315,7 @@ export default function ReconcilePage() {
     }
 
     setLastBatchId(batchId);
+    markTaskDone("first_import");
     setParsedPreview(null);
     setImportNotice(
       lang === "en"
@@ -414,6 +437,7 @@ export default function ReconcilePage() {
   const handleCloseMonth = async () => {
     const rec = buildMonthlyClosureRecord(summary);
     await db.monthly_closures.put(rec);
+    markTaskDone("first_month_close");
   };
 
   const handleExportMonthPack = async () => {
@@ -459,6 +483,81 @@ export default function ReconcilePage() {
           </SelectContent>
         </Select>
       </div>
+
+      {/* L2-1 Import Checklist (shown before first import) */}
+      <TaskChecklist
+        task="first_import"
+        when={shouldShowImportChecklist(onboarding, {
+          statementTxnCount: statementTxns.length,
+        })}
+        title={lang === "en" ? "Tidy up this month's statement" : "整理这个月的账单"}
+        items={[
+          {
+            label:
+              lang === "en"
+                ? "Export CSV/PDF from your bank, Alipay, or WeChat"
+                : "从银行 / 支付宝 / 微信导出 CSV 或 PDF 月结单",
+            done: Boolean(parsedPreview) || statementTxns.length > 0,
+            action: (
+              <Link
+                href="/help#export"
+                className="text-xs font-medium underline underline-offset-2 text-foreground"
+              >
+                {lang === "en" ? "How to export?" : "怎么导出？"}
+              </Link>
+            ),
+          },
+          {
+            label:
+              lang === "en"
+                ? "Upload it below and verify row count & total"
+                : "拖进下方上传框，核对笔数和总金额",
+            done: statementTxns.length > 0,
+          },
+          {
+            label:
+              lang === "en"
+                ? "Match statements and spot expenses without receipts"
+                : "查看哪些消费还没留票，一键补录或标记",
+            done: Boolean(closure),
+          },
+        ]}
+      />
+
+      {/* L2-2 Monthly Close 3-Bucket Explainer Coach */}
+      <CoachCard
+        task="first_month_close"
+        when={shouldShowCloseCoach(onboarding, {
+          hasReconcileBuckets: reconciliation.length > 0,
+        })}
+        title={
+          lang === "en"
+            ? "How to clear the 3 exception buckets"
+            : "这次核对发现的 3 类情况怎么处置"
+        }
+      >
+        <ul className="space-y-1 text-muted-foreground">
+          <li>
+            • <strong className="text-foreground">{lang === "en" ? "On statement, no receipt" : "账单有、你没留票"}</strong>
+            <TermTip term="gap" />：
+            {lang === "en"
+              ? "Log it in 1 tap or mark as no receipt needed."
+              : "点「补录」记入账本，或补拍对应凭证。"}
+          </li>
+          <li>
+            • <strong className="text-foreground">{lang === "en" ? "Receipt exists, not on statement" : "票有、账单没有"}</strong>：
+            {lang === "en"
+              ? "Usually cash or another card — tap Mark Checked."
+              : "通常是现金消费或另一张卡，核对后点「标记已核对」。"}
+          </li>
+          <li>
+            • <strong className="text-foreground">{lang === "en" ? "Amount doesn't match" : "金额对不上"}</strong>：
+            {lang === "en"
+              ? "Pick 'Use Statement' (adds tip/FX) or 'Keep Receipt'."
+              : "小费/汇率差直接选「以账单为准」或「保留小票金额」。"}
+          </li>
+        </ul>
+      </CoachCard>
 
       {/* One-Sentence Monthly Close Status Banner */}
       <Card className="border-border bg-secondary/40 py-4 gap-2">

@@ -3,7 +3,8 @@
 > **A local-first personal ledger where every transaction matches its proof.**  
 > **一本能对上账、拿得出凭证的个人账本。**
 
-Live PWA: **https://slipbook-tonywens-projects.vercel.app** (zero sign-up required — runs directly in your browser's IndexedDB)
+Live PWA: **https://slipbook-tonywens-projects.vercel.app** (zero sign-up required — runs directly in your browser's IndexedDB)  
+New here? Read the **[3-Minute Quickstart Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)** or visit `/help` inside the app.
 
 ---
 

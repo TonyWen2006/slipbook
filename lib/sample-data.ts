@@ -1,6 +1,10 @@
 "use client";
 
-import { ensureSeedData, localCreateBatchExpenses } from "@/lib/db/dexie";
+import { db, ensureSeedData, localCreateBatchExpenses } from "@/lib/db/dexie";
+import { setSandboxFlag } from "@/lib/onboarding";
+
+export const SANDBOX_LEDGER_ID = "sandbox";
+export const REAL_LEDGER_ID = "local-default";
 
 function daysAgoISO(daysAgo: number): string {
   const d = new Date(Date.now() - daysAgo * 86400000);
@@ -8,14 +12,25 @@ function daysAgoISO(daysAgo: number): string {
 }
 
 /**
- * Populates 8 realistic sample transactions so new visitors can immediately
- * explore charts, price tracking, subscriptions, warranty vault, and search.
+ * Seeds 8 realistic sample transactions strictly inside the isolated "sandbox" ledger
+ * so real user books ("local-default") are NEVER polluted.
  */
 export async function seedSampleExpenses(): Promise<void> {
   await ensureSeedData();
+
+  const existingSandboxCount = await db.expenses
+    .filter((e) => !e.is_deleted && e.ledger_id === SANDBOX_LEDGER_ID)
+    .count();
+
+  if (existingSandboxCount > 0) {
+    setSandboxFlag(true);
+    return;
+  }
+
   await localCreateBatchExpenses(
     [
       {
+        ledger_id: SANDBOX_LEDGER_ID,
         type: "expense",
         account_id: "acc-octopus",
         merchant_name: "香港麥當勞",
@@ -28,11 +43,12 @@ export async function seedSampleExpenses(): Promise<void> {
           { name: "板燒雞腿包套餐", quantity: 1, unit_price: 46, total_price: 46 },
           { name: "美式咖啡", quantity: 1, unit_price: 12, total_price: 12 },
         ],
-        notes: "示例账单",
+        notes: "沙盒示例账单",
         tags: ["sample"],
         status: "confirmed",
       },
       {
+        ledger_id: SANDBOX_LEDGER_ID,
         type: "expense",
         account_id: "acc-octopus",
         merchant_name: "百佳超市 PARKnSHOP",
@@ -51,6 +67,7 @@ export async function seedSampleExpenses(): Promise<void> {
         status: "confirmed",
       },
       {
+        ledger_id: SANDBOX_LEDGER_ID,
         type: "expense",
         account_id: "acc-credit",
         merchant_name: "Starbucks",
@@ -65,6 +82,7 @@ export async function seedSampleExpenses(): Promise<void> {
         status: "confirmed",
       },
       {
+        ledger_id: SANDBOX_LEDGER_ID,
         type: "expense",
         account_id: "acc-octopus",
         merchant_name: "港铁 MTR",
@@ -79,6 +97,7 @@ export async function seedSampleExpenses(): Promise<void> {
         status: "confirmed",
       },
       {
+        ledger_id: SANDBOX_LEDGER_ID,
         type: "expense",
         account_id: "acc-credit",
         merchant_name: "Apple Store",
@@ -95,6 +114,7 @@ export async function seedSampleExpenses(): Promise<void> {
         status: "confirmed",
       },
       {
+        ledger_id: SANDBOX_LEDGER_ID,
         type: "expense",
         account_id: "acc-credit",
         merchant_name: "Netflix",
@@ -109,6 +129,7 @@ export async function seedSampleExpenses(): Promise<void> {
         status: "confirmed",
       },
       {
+        ledger_id: SANDBOX_LEDGER_ID,
         type: "expense",
         account_id: "acc-alipay",
         merchant_name: "遇见小面",
@@ -123,6 +144,7 @@ export async function seedSampleExpenses(): Promise<void> {
         status: "confirmed",
       },
       {
+        ledger_id: SANDBOX_LEDGER_ID,
         type: "refund",
         account_id: "acc-octopus",
         merchant_name: "百佳超市 (退款)",
@@ -138,4 +160,49 @@ export async function seedSampleExpenses(): Promise<void> {
     ],
     { userId: "local", cloudSyncEnabled: false }
   );
+
+  setSandboxFlag(true);
+}
+
+/**
+ * Exits sandbox mode:
+ * - keepSamples = false: permanently clears all sandbox sample records (clean slate)
+ * - keepSamples = true: moves the 8 sample records into the user's real ledger
+ */
+export async function exitSandboxMode(keepSamples: boolean): Promise<void> {
+  const sandboxRows = await db.expenses
+    .filter((e) => e.ledger_id === SANDBOX_LEDGER_ID)
+    .toArray();
+
+  if (keepSamples) {
+    await db.expenses.bulkPut(
+      sandboxRows.map((row) => ({
+        ...row,
+        ledger_id: REAL_LEDGER_ID,
+        tags: row.tags.filter((t) => t !== "sample"),
+      }))
+    );
+  } else if (sandboxRows.length > 0) {
+    await db.expenses.bulkDelete(sandboxRows.map((r) => r.id));
+  }
+
+  setSandboxFlag(false);
+}
+
+/**
+ * Utility to clean any legacy sample rows that were previously inserted with tag "sample".
+ */
+export async function clearAllSampleData(): Promise<number> {
+  const sampleRows = await db.expenses
+    .filter(
+      (e) =>
+        e.ledger_id === SANDBOX_LEDGER_ID ||
+        (Array.isArray(e.tags) && e.tags.includes("sample"))
+    )
+    .toArray();
+  if (sampleRows.length > 0) {
+    await db.expenses.bulkDelete(sampleRows.map((r) => r.id));
+  }
+  setSandboxFlag(false);
+  return sampleRows.length;
 }

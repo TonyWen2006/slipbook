@@ -6,7 +6,11 @@ import { getReceiptSignedUrl } from "@/lib/supabase/expenses";
 import type { Expense } from "@/lib/types/expense";
 
 function escapeCsvCell(value: unknown): string {
-  const str = String(value ?? "");
+  let str = String(value ?? "");
+  // Prevent Excel / Sheets CSV formula injection (=, +, -, @, tab, CR)
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

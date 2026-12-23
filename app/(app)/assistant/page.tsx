@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { db } from "@/lib/db/dexie";
+import { fetchAiEndpoint } from "@/lib/api-client";
 import { convertAmount } from "@/lib/exchange-rates";
 import {
   CATEGORY_BADGE_STYLES,
@@ -36,7 +37,7 @@ interface QueryFilter {
 
 export default function AssistantPage() {
   const { t, lang } = useI18n();
-  const { primaryCurrency, rates, isOnline } = useLocalApp();
+  const { primaryCurrency, rates, isOnline, activeLedgerId } = useLocalApp();
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -75,10 +76,10 @@ export default function AssistantPage() {
         );
       }
 
-      const planRes = await fetch("/api/ai/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "plan", question: q, lang }),
+      const planRes = await fetchAiEndpoint("/api/ai/chat", {
+        mode: "plan",
+        question: q,
+        lang,
       });
       const planJson = await planRes.json();
       if (!planRes.ok || !planJson.success) {
@@ -86,7 +87,13 @@ export default function AssistantPage() {
       }
 
       const filter: QueryFilter = planJson.filter ?? {};
-      const all = await db.expenses.filter((e) => !e.is_deleted).toArray();
+      const all = await db.expenses
+        .filter(
+          (e) =>
+            !e.is_deleted &&
+            (e.ledger_id || "local-default") === activeLedgerId
+        )
+        .toArray();
 
       let matched = all.filter((e) => {
         if (filter.dateFrom && e.transaction_date < filter.dateFrom) return false;
@@ -156,10 +163,11 @@ export default function AssistantPage() {
         })),
       };
 
-      const ansRes = await fetch("/api/ai/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "answer", question: q, stats, lang }),
+      const ansRes = await fetchAiEndpoint("/api/ai/chat", {
+        mode: "answer",
+        question: q,
+        stats,
+        lang,
       });
       const ansJson = await ansRes.json();
       if (!ansRes.ok || !ansJson.success) {

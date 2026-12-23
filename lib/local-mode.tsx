@@ -18,17 +18,27 @@ import {
   FALLBACK_RATES,
   getCachedExchangeRates,
   getPrimaryCurrency,
+  isOfflineRates,
   refreshExchangeRates,
   setPrimaryCurrency as savePrimaryCurrency,
 } from "@/lib/exchange-rates";
+import {
+  createDefaultOnboardingState,
+  incrementVisitCount,
+  loadOnboardingState,
+  subscribeOnboarding,
+  type OnboardingState,
+} from "@/lib/onboarding";
+import { REAL_LEDGER_ID, SANDBOX_LEDGER_ID } from "@/lib/sample-data";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import type { Currency } from "@/lib/types/expense";
-
-const CLOUD_SYNC_KEY = "rt_cloud_sync_enabled_v2";
 
 interface LocalAppContextValue {
   isOnline: boolean;
   storagePersisted: boolean;
+  recheckStoragePersisted: () => Promise<boolean>;
+  isStandalonePwa: boolean;
+  isIOSDevice: boolean;
   userId: string;
   userEmail: string | null;
   cloudSyncEnabled: boolean;
@@ -37,15 +47,24 @@ interface LocalAppContextValue {
   setPrimaryCurrency: (c: Currency) => void;
   rates: Record<string, number>;
   ratesDate: string;
+  isOfflineFx: boolean;
   syncing: boolean;
   lastSyncedAt: string | null;
   triggerSync: () => Promise<SyncResult>;
   refreshRates: () => Promise<void>;
+  onboarding: OnboardingState;
+  isSandbox: boolean;
+  activeLedgerId: string;
 }
+
+const CLOUD_SYNC_KEY = "rt_cloud_sync_enabled_v2";
 
 const LocalAppContext = createContext<LocalAppContextValue>({
   isOnline: true,
   storagePersisted: false,
+  recheckStoragePersisted: async () => false,
+  isStandalonePwa: false,
+  isIOSDevice: false,
   userId: "local",
   userEmail: null,
   cloudSyncEnabled: false,
@@ -54,15 +73,26 @@ const LocalAppContext = createContext<LocalAppContextValue>({
   setPrimaryCurrency: () => {},
   rates: FALLBACK_RATES,
   ratesDate: "offline",
+  isOfflineFx: true,
   syncing: false,
   lastSyncedAt: null,
-  triggerSync: async () => ({ pushed: 0, pulled: 0, conflicts: 0, extractedOffline: 0 }),
+  triggerSync: async () => ({
+    pushed: 0,
+    pulled: 0,
+    conflicts: 0,
+    extractedOffline: 0,
+  }),
   refreshRates: async () => {},
+  onboarding: createDefaultOnboardingState(),
+  isSandbox: false,
+  activeLedgerId: REAL_LEDGER_ID,
 });
 
 export function LocalAppProvider({ children }: { children: React.ReactNode }) {
   const [isOnline, setIsOnline] = useState(true);
   const [storagePersisted, setStoragePersisted] = useState(false);
+  const [isStandalonePwa, setIsStandalonePwa] = useState(false);
+  const [isIOSDevice, setIsIOSDevice] = useState(false);
   const [userId, setUserId] = useState("local");
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [cloudSyncEnabled, setCloudSyncState] = useState(false);
@@ -71,6 +101,15 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
   const [ratesDate, setRatesDate] = useState("offline");
   const [syncing, setSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [onboarding, setOnboarding] = useState<OnboardingState>(() =>
+    createDefaultOnboardingState()
+  );
+
+  const recheckStoragePersisted = useCallback(async (): Promise<boolean> => {
+    const ok = await requestPersistentStorage();
+    setStoragePersisted(ok);
+    return ok;
+  }, []);
 
   const setCloudSyncEnabled = useCallback((enabled: boolean) => {
     setCloudSyncState(enabled);
@@ -108,11 +147,27 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
     setRatesDate(updated.date);
   }, []);
 
-  // Initialize storage persistence, FX rates, settings, and Supabase auth listener
   useEffect(() => {
     setIsOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
     setPrimaryCurrencyState(getPrimaryCurrency());
     setLastSyncedAt(getLastSyncedAt());
+
+    // Detect standalone PWA + iOS Safari for 7-day eviction protection guidance
+    const standalone =
+      window.matchMedia?.("(display-mode: standalone)").matches ||
+      Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+    const ios =
+      /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    setIsStandalonePwa(standalone);
+    setIsIOSDevice(ios);
+
+    // Load & track onboarding state
+    const initial = incrementVisitCount();
+    setOnboarding(initial);
+    const unsubOnboarding = subscribeOnboarding(() => {
+      setOnboarding(loadOnboardingState());
+    });
 
     const cached = getCachedExchangeRates();
     setRates(cached.rates);
@@ -130,6 +185,7 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
       setRatesDate(fx.date);
     });
 
+    let unsubAuth: (() => void) | undefined;
     if (isSupabaseConfigured()) {
       const supabase = createClient();
       supabase.auth.getUser().then(({ data }) => {
@@ -154,12 +210,15 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
           setCloudSyncState(false);
         }
       });
-
-      return () => subscription.unsubscribe();
+      unsubAuth = () => subscription.unsubscribe();
     }
+
+    return () => {
+      unsubOnboarding();
+      unsubAuth?.();
+    };
   }, []);
 
-  // Listen to online/offline events and auto-sync when connectivity returns
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
@@ -175,18 +234,23 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [triggerSync]);
 
-  // Trigger initial sync if user is signed in & cloudSyncEnabled
   useEffect(() => {
     if (isOnline && userId !== "local" && cloudSyncEnabled) {
       void triggerSync();
     }
   }, [isOnline, userId, cloudSyncEnabled, triggerSync]);
 
+  const isSandbox = Boolean(onboarding.sandbox);
+  const activeLedgerId = isSandbox ? SANDBOX_LEDGER_ID : REAL_LEDGER_ID;
+
   return (
     <LocalAppContext.Provider
       value={{
         isOnline,
         storagePersisted,
+        recheckStoragePersisted,
+        isStandalonePwa,
+        isIOSDevice,
         userId,
         userEmail,
         cloudSyncEnabled,
@@ -195,10 +259,14 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
         setPrimaryCurrency,
         rates,
         ratesDate,
+        isOfflineFx: isOfflineRates(ratesDate),
         syncing,
         lastSyncedAt,
         triggerSync,
         refreshRates,
+        onboarding,
+        isSandbox,
+        activeLedgerId,
       }}
     >
       {children}

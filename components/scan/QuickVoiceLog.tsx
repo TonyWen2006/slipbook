@@ -5,6 +5,7 @@ import { Mic, MicOff, PenLine, Loader2, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { localCreateExpense } from "@/lib/db/dexie";
+import { fetchAiEndpoint } from "@/lib/api-client";
 import { formatMoney } from "@/lib/types/expense";
 import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
@@ -111,13 +112,9 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
         return;
       }
 
-      const res = await fetch("/api/ai/quick-log", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: trimmed,
-          defaultCurrency: primaryCurrency,
-        }),
+      const res = await fetchAiEndpoint("/api/ai/quick-log", {
+        text: trimmed,
+        defaultCurrency: primaryCurrency,
       });
       const json = await res.json();
       if (!res.ok || !json.success) {

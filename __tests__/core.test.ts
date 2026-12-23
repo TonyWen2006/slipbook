@@ -14,7 +14,19 @@ import {
   resolveSyncMerge,
   toRemoteExpense,
 } from "@/lib/db/sync-mapper";
-import { buildBackupManifest } from "@/lib/full-backup";
+import { buildBackupManifest, sanitizeBackupPayload } from "@/lib/full-backup";
+import { buildExpensesCsv } from "@/lib/export-utils";
+import { convertAmount } from "@/lib/exchange-rates";
+import {
+  createDefaultOnboardingState,
+  shouldShowBackupReminder,
+  shouldShowCloseCoach,
+  shouldShowFirstScanCoach,
+  shouldShowImportChecklist,
+  shouldShowInstallPrompt,
+  shouldShowProgressCard,
+  shouldShowWelcome,
+} from "@/lib/onboarding";
 import { verifyReceiptMath } from "@/lib/receipt-math";
 import { computeMonthlyCloseSummary } from "@/lib/monthly-close";
 import { applyRules } from "@/lib/rules-engine";
@@ -596,5 +608,155 @@ describe("Receipt Math Self-Check, Full Backup Manifest & Monthly Close", () => 
     expect(summary.missingReceiptCount).toBe(1);
     expect(summary.missingReceiptAmount).toBe(75);
     expect(summary.evidenceCoveragePct).toBe(50);
+  });
+});
+
+describe("Code Audit Fixes: CSV Direction, Formula Injection, Hungarian Recon & Onboarding Predicates", () => {
+  it("parses unsigned bank CSV positive amounts as 'in', negative as 'out', and handles Deposit/Withdrawal + quoted newlines", () => {
+    const bankCsv = [
+      "Date,Description,Amount,Remark",
+      '2026-12-01,Salary Payroll,25000.00,"Monthly pay\nline 2"',
+      "2026-12-02,MTR Transit,-24.50,Commute",
+    ].join("\n");
+
+    const parsed = parseBillCsv(bankCsv, "HKD");
+    expect(parsed.rows).toHaveLength(2);
+    expect(parsed.rows[0].direction).toBe("in");
+    expect(parsed.rows[0].amount).toBe(25000);
+    expect(parsed.rows[1].direction).toBe("out");
+    expect(parsed.rows[1].amount).toBe(24.5);
+
+    const splitColCsv = [
+      "Date,Details,Deposit,Withdrawal",
+      "2026-12-05,FPS Transfer In,800.00,",
+      "2026-12-06,Cafe Latte,,45.00",
+    ].join("\n");
+    const parsed2 = parseBillCsv(splitColCsv, "HKD");
+    expect(parsed2.rows).toHaveLength(2);
+    expect(parsed2.rows[0].direction).toBe("in");
+    expect(parsed2.rows[1].direction).toBe("out");
+  });
+
+  it("neutralizes Excel CSV formula injection prefixes", () => {
+    const csv = buildExpensesCsv([
+      {
+        id: "f1",
+        user_id: "local",
+        merchant_name: "=CMD|' /C calc'!A0",
+        transaction_date: "2026-12-20",
+        total_amount: 10,
+        currency: "HKD",
+        category: "other",
+        items: [],
+        notes: "+1+1",
+        tags: [],
+        receipt_image_path: null,
+        status: "confirmed",
+        sync_status: "local_only",
+        created_at: "",
+        updated_at: "",
+      },
+    ]);
+    expect(csv).toContain("'=CMD");
+    expect(csv).toContain("'+1+1");
+  });
+
+  it("uses global optimal assignment so an earlier mismatch does not steal an exact match from a later txn", () => {
+    const txns: StatementTxn[] = [
+      {
+        id: "t-mismatch-first",
+        ledger_id: "local-default",
+        account_id: "acc-credit",
+        txn_time: "2026-12-20",
+        merchant: "Starbucks",
+        amount: 55, // +10% higher than e-exact (50), would greedily steal e-exact if greedy
+        currency: "HKD",
+        direction: "out",
+        source: "bank_csv",
+        external_id: "ext-m1",
+        match_status: "unmatched",
+        import_batch_id: "b4",
+        created_at: "",
+      },
+      {
+        id: "t-exact-second",
+        ledger_id: "local-default",
+        account_id: "acc-credit",
+        txn_time: "2026-12-20",
+        merchant: "Starbucks",
+        amount: 50, // exact match with e-exact!
+        currency: "HKD",
+        direction: "out",
+        source: "bank_csv",
+        external_id: "ext-m2",
+        match_status: "unmatched",
+        import_batch_id: "b4",
+        created_at: "",
+      },
+    ];
+
+    const expenses: Expense[] = [
+      {
+        id: "e-exact",
+        user_id: "local",
+        type: "expense",
+        account_id: "acc-credit",
+        merchant_name: "Starbucks",
+        transaction_date: "2026-12-20",
+        total_amount: 50,
+        currency: "HKD",
+        category: "food",
+        items: [],
+        notes: "",
+        tags: [],
+        receipt_image_path: null,
+        status: "confirmed",
+        sync_status: "local_only",
+        created_at: "",
+        updated_at: "",
+      },
+    ];
+
+    const report = computeTwoWayReconciliation(txns, expenses);
+    const exactRes = report.statementResults.find((r) => r.txn.id === "t-exact-second")!;
+    expect(exactRes.bucket).toBe("auto_matched");
+    expect(exactRes.bestExpense?.id).toBe("e-exact");
+  });
+
+  it("validates backup payload with Zod and rejects unknown FX currencies", () => {
+    const { data, invalidRowsSkipped } = sanitizeBackupPayload({
+      expenses: [
+        {
+          id: "ok-1",
+          merchant_name: "Cafe",
+          transaction_date: "2026-12-20",
+          total_amount: 30,
+          currency: "HKD",
+          category: "food",
+        },
+        { bad: "corrupted-row" },
+      ],
+    });
+    expect(data.expenses).toHaveLength(1);
+    expect(invalidRowsSkipped).toBe(1);
+    expect(() => convertAmount(100, "XYZ_UNKNOWN", "HKD")).toThrow();
+  });
+
+  it("evaluates all 7 onboarding trigger predicates deterministically", () => {
+    const fresh = createDefaultOnboardingState();
+    expect(shouldShowWelcome(fresh, { realExpenseCount: 0 })).toBe(true);
+    expect(shouldShowWelcome({ ...fresh, sandbox: true }, { realExpenseCount: 0 })).toBe(false);
+    expect(shouldShowFirstScanCoach(fresh)).toBe(true);
+    expect(shouldShowProgressCard(fresh, { realExpenseCount: 2 })).toBe(true);
+    expect(shouldShowProgressCard(fresh, { realExpenseCount: 3 })).toBe(false);
+    expect(shouldShowImportChecklist(fresh, { statementTxnCount: 0 })).toBe(true);
+    expect(shouldShowCloseCoach(fresh, { hasReconcileBuckets: true })).toBe(true);
+    expect(shouldShowBackupReminder(fresh, { realExpenseCount: 20, dayOfMonth: 15 })).toBe(true);
+    expect(
+      shouldShowInstallPrompt({ ...fresh, visits: 2 }, { isStandalone: false, isIOS: true })
+    ).toBe(true);
+    expect(
+      shouldShowInstallPrompt({ ...fresh, visits: 1 }, { isStandalone: false, isIOS: true })
+    ).toBe(false);
   });
 });

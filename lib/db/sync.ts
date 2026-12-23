@@ -12,7 +12,38 @@ import type { ReceiptExtractionResult } from "@/lib/types/expense";
 import { getTodayISO } from "@/lib/types/expense";
 
 const LAST_SYNCED_KEY = "rt_last_synced_at_v2";
+const LAST_SYNCED_CURSOR_KEY = "rt_last_synced_cursor_v3";
 const RECEIPT_BUCKET = "receipts";
+const PULL_PAGE_SIZE = 500;
+
+interface SyncCursor {
+  updated_at: string;
+  id: string;
+}
+
+function getSyncCursor(): SyncCursor | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(LAST_SYNCED_CURSOR_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as SyncCursor;
+      if (parsed?.updated_at && parsed?.id) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  const legacyTs = localStorage.getItem(LAST_SYNCED_KEY);
+  if (legacyTs) {
+    return { updated_at: legacyTs, id: "00000000-0000-0000-0000-000000000000" };
+  }
+  return null;
+}
+
+function saveSyncCursor(cursor: SyncCursor): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(LAST_SYNCED_CURSOR_KEY, JSON.stringify(cursor));
+  localStorage.setItem(LAST_SYNCED_KEY, cursor.updated_at);
+}
 
 export interface SyncResult {
   pushed: number;
@@ -168,59 +199,73 @@ export async function syncWithSupabase(): Promise<SyncResult> {
       }
     }
 
-    // 2. Pull remote changes incrementally using server updated_at cursor
-    const lastSynced = getLastSyncedAt();
-    let pullQuery = supabase
-      .from("expenses")
-      .select("*")
-      .order("updated_at", { ascending: true })
-      .order("id", { ascending: true });
+    // 2. Pull remote changes incrementally with composite (updated_at, id) keyset pagination
+    let cursor = getSyncCursor();
+    let keepPaging = true;
+    let pageGuard = 0;
 
-    if (lastSynced) {
-      pullQuery = pullQuery.gt("updated_at", lastSynced);
-    }
+    while (keepPaging && pageGuard < 40) {
+      pageGuard++;
+      let pullQuery = supabase
+        .from("expenses")
+        .select("*")
+        .order("updated_at", { ascending: true })
+        .order("id", { ascending: true })
+        .limit(PULL_PAGE_SIZE);
 
-    const { data: remoteRows, error: pullErr } = await pullQuery;
-    if (pullErr) throw new Error(pullErr.message);
-
-    let maxServerUpdatedAt = lastSynced;
-
-    for (const row of remoteRows ?? []) {
-      const remoteUpdated = String(row.updated_at ?? "");
-      if (
-        remoteUpdated &&
-        (!maxServerUpdatedAt ||
-          Date.parse(remoteUpdated) > Date.parse(maxServerUpdatedAt))
-      ) {
-        maxServerUpdatedAt = remoteUpdated;
+      if (cursor) {
+        pullQuery = pullQuery.or(
+          `updated_at.gt.${cursor.updated_at},and(updated_at.eq.${cursor.updated_at},id.gt.${cursor.id})`
+        );
       }
 
-      const local = await db.expenses.get(String(row.id));
-      const remoteExp = fromRemoteExpense(row, local);
-      const remoteDeleted = Boolean(row.deleted_at);
-      const decision = resolveSyncMerge(local, remoteExp, remoteDeleted);
+      const { data: remoteRows, error: pullErr } = await pullQuery;
+      if (pullErr) throw new Error(pullErr.message);
 
-      if (decision.action === "delete_local") {
-        await db.expenses.delete(String(row.id));
-        pulled++;
-      } else if (decision.action === "conflict" && local) {
-        await db.sync_conflicts.put({
-          id: `conflict-${local.id}`,
-          expense_id: local.id,
-          local_snapshot: local,
-          remote_snapshot: remoteExp,
-          reason: decision.reason,
-          detected_at: new Date().toISOString(),
-        });
-        conflicts++;
-      } else if (decision.action === "apply_remote") {
-        await db.expenses.put(remoteExp);
-        pulled++;
+      const batch = remoteRows ?? [];
+      for (const row of batch) {
+        const remoteUpdated = String(row.updated_at ?? "");
+        const remoteId = String(row.id ?? "");
+        if (remoteUpdated && remoteId) {
+          const nextEpoch = Date.parse(remoteUpdated) || 0;
+          const curEpoch = cursor ? Date.parse(cursor.updated_at) || 0 : -1;
+          if (
+            !cursor ||
+            nextEpoch > curEpoch ||
+            (nextEpoch === curEpoch && remoteId > cursor.id)
+          ) {
+            cursor = { updated_at: remoteUpdated, id: remoteId };
+          }
+        }
+
+        const local = await db.expenses.get(remoteId);
+        const remoteExp = fromRemoteExpense(row, local);
+        const remoteDeleted = Boolean(row.deleted_at);
+        const decision = resolveSyncMerge(local, remoteExp, remoteDeleted);
+
+        if (decision.action === "delete_local") {
+          await db.expenses.delete(remoteId);
+          pulled++;
+        } else if (decision.action === "conflict" && local) {
+          await db.sync_conflicts.put({
+            id: `conflict-${local.id}`,
+            expense_id: local.id,
+            local_snapshot: local,
+            remote_snapshot: remoteExp,
+            reason: decision.reason,
+            detected_at: new Date().toISOString(),
+          });
+          conflicts++;
+        } else if (decision.action === "apply_remote") {
+          await db.expenses.put(remoteExp);
+          pulled++;
+        }
       }
-    }
 
-    if (typeof window !== "undefined" && maxServerUpdatedAt) {
-      localStorage.setItem(LAST_SYNCED_KEY, maxServerUpdatedAt);
+      if (cursor) {
+        saveSyncCursor(cursor);
+      }
+      keepPaging = batch.length >= PULL_PAGE_SIZE;
     }
 
     return { pushed, pulled, conflicts, extractedOffline };

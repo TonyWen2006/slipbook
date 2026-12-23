@@ -1,6 +1,6 @@
 const SHARE_CACHE_NAME = "receipt-share-target-v1";
 const SHARE_CACHE_KEY = "/__shared-receipt__";
-const APP_SHELL_CACHE = "slipbook-shell-v3";
+const APP_SHELL_CACHE = "slipbook-shell-v4";
 
 self.addEventListener("install", () => {
   self.skipWaiting();
@@ -92,10 +92,16 @@ async function handleShareTarget(request) {
     if (file && typeof file.arrayBuffer === "function") {
       const cache = await caches.open(SHARE_CACHE_NAME);
       const buffer = await file.arrayBuffer();
+      const lowerName = (file.name || "").toLowerCase();
+      const inferredType =
+        file.type ||
+        (lowerName.endsWith(".pdf") ? "application/pdf" : "image/jpeg");
       const response = new Response(buffer, {
         headers: {
-          "Content-Type": file.type || "image/jpeg",
-          "X-Shared-Filename": encodeURIComponent(file.name || "receipt.jpg"),
+          "Content-Type": inferredType,
+          "X-Shared-Filename": encodeURIComponent(
+            file.name || (inferredType === "application/pdf" ? "shared.pdf" : "receipt.jpg")
+          ),
         },
       });
       await cache.put(SHARE_CACHE_KEY, response);

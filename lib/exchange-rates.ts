@@ -98,6 +98,10 @@ export async function refreshExchangeRates(
   }
 }
 
+export function isOfflineRates(ratesDate: string | null | undefined): boolean {
+  return !ratesDate || ratesDate === "offline";
+}
+
 export function convertAmount(
   amount: number,
   from: string,
@@ -106,8 +110,11 @@ export function convertAmount(
 ): number {
   if (!Number.isFinite(amount)) return 0;
   if (from === to) return Number(amount.toFixed(2));
-  const fromRate = rates[from] ?? FALLBACK_RATES[from] ?? 1;
-  const toRate = rates[to] ?? FALLBACK_RATES[to] ?? 1;
+  const fromRate = rates[from] ?? FALLBACK_RATES[from];
+  const toRate = rates[to] ?? FALLBACK_RATES[to];
+  if (!fromRate || !toRate) {
+    throw new Error(`Unsupported currency conversion: ${from} -> ${to}`);
+  }
   const usd = amount / fromRate;
   return Number((usd * toRate).toFixed(2));
 }

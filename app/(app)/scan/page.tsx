@@ -14,7 +14,17 @@ import {
   AlertTriangle,
   WifiOff,
   Zap,
+  Inbox,
+  ChevronDown,
+  ChevronUp,
+  ArrowRight,
 } from "lucide-react";
+import { CoachCard } from "@/components/onboarding/CoachCard";
+import {
+  logOnboardEvent,
+  markTaskDone,
+  shouldShowFirstScanCoach,
+} from "@/lib/onboarding";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -36,6 +46,7 @@ import {
   db,
   localCreateBatchExpenses,
   localCreateExpense,
+  localUpdateExpense,
 } from "@/lib/db/dexie";
 import {
   computeBlobSha256,
@@ -67,6 +78,9 @@ function ScanPageContent() {
     primaryCurrency,
     rates,
     triggerSync,
+    activeLedgerId,
+    onboarding,
+    recheckStoragePersisted,
   } = useLocalApp();
   const searchParams = useSearchParams();
 
@@ -84,6 +98,16 @@ function ScanPageContent() {
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
   const [mathCheck, setMathCheck] = useState<ReceiptMathCheck | null>(null);
   const [pdfNotice, setPdfNotice] = useState<string | null>(null);
+  const [autoDraftId, setAutoDraftId] = useState<string | null>(null);
+  const [routedToInboxReason, setRoutedToInboxReason] = useState<string | null>(null);
+  const [quickConfirmMode, setQuickConfirmMode] = useState(false);
+  const [showFullForm, setShowFullForm] = useState(false);
+  const [savedRealCount, setSavedRealCount] = useState<number>(1);
+  const [lastSavedSummary, setLastSavedSummary] = useState<{
+    merchant: string;
+    amount: number;
+    currency: string;
+  } | null>(null);
   const [formKey, setFormKey] = useState(0);
 
   const [initialValues, setInitialValues] = useState<
@@ -167,7 +191,22 @@ function ScanPageContent() {
           const mCheck = verifyReceiptMath(single);
           setMathCheck(mCheck);
 
-          setInitialValues({
+          const needsInboxReview =
+            single.confidence !== "high" ||
+            (single.uncertain_fields?.length ?? 0) > 0 ||
+            (mCheck.checked && !mCheck.valid) ||
+            single.total_amount <= 0 ||
+            !single.merchant_name.trim();
+
+          const mergedTags = Array.from(
+            new Set([
+              ...ruled.tags,
+              ...(needsInboxReview ? ["low-confidence"] : []),
+              ...(mCheck.checked && !mCheck.valid ? ["math-mismatch"] : []),
+            ])
+          );
+
+          const nextInitial: Partial<ExpenseFormValues> = {
             type: single.is_refund ? "refund" : "expense",
             account_id: ruled.account_id || "acc-octopus",
             merchant_name: single.merchant_name,
@@ -177,19 +216,96 @@ function ScanPageContent() {
             category: ruled.category,
             subcategory_id: ruled.subcategory_id,
             items: single.items,
-            notes: "",
-            tags: ruled.tags,
+            notes:
+              mCheck.checked && !mCheck.valid
+                ? lang === "en"
+                  ? mCheck.messageEn
+                  : mCheck.messageZh
+                : "",
+            tags: mergedTags,
             is_warranty: Boolean(single.is_warranty),
             warranty_months: single.warranty_months || 0,
-          });
+          };
+
+          setInitialValues(nextInitial);
           setUncertainFields(single.uncertain_fields ?? []);
+
+          // Smart Routing (Option A): Low confidence or math mismatch -> auto-stash in /inbox Review Queue
+          if (needsInboxReview) {
+            const baseAmt = convertAmount(
+              single.total_amount,
+              single.currency || primaryCurrency,
+              primaryCurrency,
+              rates
+            );
+            const draft = await localCreateExpense(
+              {
+                ledger_id: activeLedgerId,
+                type: single.is_refund ? "refund" : "expense",
+                account_id: ruled.account_id || "acc-octopus",
+                merchant_name: single.merchant_name || (lang === "en" ? "Unverified Receipt" : "待核对小票"),
+                transaction_date: single.date || getTodayISO(),
+                total_amount: single.total_amount,
+                currency: single.currency || primaryCurrency,
+                fx_rate:
+                  single.total_amount > 0
+                    ? Number((baseAmt / single.total_amount).toFixed(6))
+                    : 1,
+                base_amount: baseAmt,
+                category: ruled.category,
+                subcategory_id: ruled.subcategory_id,
+                items: single.items,
+                notes: nextInitial.notes || "",
+                tags: mergedTags,
+                is_warranty: Boolean(single.is_warranty),
+                warranty_months: single.warranty_months || 0,
+                status: "draft",
+              },
+              {
+                imageBlob: compressed?.blob ?? null,
+                thumbnailBlob: compressed?.thumbnailBlob ?? null,
+                imageHash,
+                perceptualHash,
+                userId,
+                cloudSyncEnabled,
+              }
+            );
+            setAutoDraftId(draft.id);
+            setRoutedToInboxReason(
+              mCheck.checked && !mCheck.valid
+                ? lang === "en"
+                  ? "Receipt math mismatch detected — saved as a draft in Review Inbox."
+                  : "小票金额自校验发现差额，已自动放入「待确认箱」等你核对。"
+                : lang === "en"
+                  ? "Some fields had low confidence — saved as a draft in Review Inbox."
+                  : "部分字段识别置信度较低，已自动放入「待确认箱」，确认后才会正式入账。"
+            );
+            setQuickConfirmMode(false);
+            setShowFullForm(true);
+          } else {
+            setAutoDraftId(null);
+            setRoutedToInboxReason(null);
+            setQuickConfirmMode(true);
+            setShowFullForm(false);
+          }
         }
 
+        logOnboardEvent("first_scan_success", { count: list.length });
         setFormKey((k) => k + 1);
         setStage("review");
       }
     },
-    [lang, primaryCurrency]
+    [
+      activeLedgerId,
+      cloudSyncEnabled,
+      compressed,
+      imageHash,
+      lang,
+      perceptualHash,
+      primaryCurrency,
+      rates,
+      userId,
+    ]
   );
 
   const runExtraction = useCallback(
@@ -270,6 +386,9 @@ function ScanPageContent() {
           if (res.status === 429) {
             throw new Error("RATE_LIMIT");
           }
+          if (res.status === 500 || res.status === 503) {
+            throw new Error("UNCONFIGURED");
+          }
           throw new Error("EXTRACT_FAILED");
         }
 
@@ -292,16 +411,23 @@ function ScanPageContent() {
 
         await populateExtractedList(list);
       } catch (err) {
+        logOnboardEvent("first_scan_fail");
         setBatchRows(null);
+        setQuickConfirmMode(false);
+        setShowFullForm(true);
         const code = err instanceof Error ? err.message : "";
         setExtractError(
           code === "RATE_LIMIT"
             ? lang === "en"
-              ? "Too many scans right now — please wait a moment or fill in the form below."
-              : "当前识别次数较多，请稍候片刻再试，也可以直接填写下方表单保存。"
-            : lang === "en"
-              ? "Could not read this photo clearly. You can type the amount below or choose another photo."
-              : "这张图片暂未识别成功，你可以直接填写下方金额和商家，或换一张更清晰的照片。"
+              ? "Daily or short-term scan limit reached (resets at midnight). You can fill in the form below right away."
+              : "当前识别次数达到上限（次日 0 点恢复）。你可以直接填写下方表单保存。"
+            : code === "UNCONFIGURED"
+              ? lang === "en"
+                ? "Automatic scanning is not configured on this deployment. You can still enter expenses manually below."
+                : "当前部署尚未开启识别服务，你可以直接手动填写下方金额与商家。"
+              : lang === "en"
+                ? "Could not read this photo clearly. Your photo is safely saved locally — fill in the fields below or pick a clearer photo."
+                : "这张图片暂未识别成功。你的照片已保存在本地，可以直接填写下方表单保存，或换一张更清晰的照片重试。"
         );
         setInitialValues({
           type: "expense",
@@ -456,6 +582,10 @@ function ScanPageContent() {
     setDuplicateWarning(null);
     setMathCheck(null);
     setPdfNotice(null);
+    setAutoDraftId(null);
+    setRoutedToInboxReason(null);
+    setQuickConfirmMode(false);
+    setShowFullForm(false);
     setBatchRows(null);
     setExtractError(null);
     setSaveError(null);
@@ -492,23 +622,58 @@ function ScanPageContent() {
           ? Number((baseAmt / values.total_amount).toFixed(6))
           : 1;
 
-      await localCreateExpense(
-        {
-          ...values,
-          fx_rate: fxRate,
-          base_amount: baseAmt,
-          status: "confirmed",
-        },
-        {
-          imageBlob: compressed?.blob ?? null,
-          thumbnailBlob: compressed?.thumbnailBlob ?? null,
-          imageHash,
-          perceptualHash,
-          userId,
-          cloudSyncEnabled,
-        }
-      );
+      if (autoDraftId) {
+        await localUpdateExpense(
+          autoDraftId,
+          {
+            ...values,
+            fx_rate: fxRate,
+            base_amount: baseAmt,
+            tags: (values.tags ?? []).filter(
+              (tg) => tg !== "low-confidence" && tg !== "math-mismatch"
+            ),
+            status: "confirmed",
+          },
+          cloudSyncEnabled
+        );
+      } else {
+        await localCreateExpense(
+          {
+            ...values,
+            ledger_id: activeLedgerId,
+            fx_rate: fxRate,
+            base_amount: baseAmt,
+            status: "confirmed",
+          },
+          {
+            imageBlob: compressed?.blob ?? null,
+            thumbnailBlob: compressed?.thumbnailBlob ?? null,
+            imageHash,
+            perceptualHash,
+            userId,
+            cloudSyncEnabled,
+          }
+        );
+      }
       if (cloudSyncEnabled && isOnline) void triggerSync();
+      markTaskDone("first_receipt");
+      void recheckStoragePersisted();
+      const totalNow = await db.expenses
+        .filter(
+          (e) =>
+            !e.is_deleted &&
+            (e.ledger_id || "local-default") === activeLedgerId &&
+            e.status === "confirmed"
+        )
+        .count();
+      if (totalNow >= 3) markTaskDone("three_receipts");
+      setSavedRealCount(totalNow);
+      setLastSavedSummary({
+        merchant: values.merchant_name,
+        amount: values.total_amount,
+        currency: values.currency,
+      });
+      setAutoDraftId(null);
       setSavedCount(1);
       setStage("saved");
     } catch (err) {
@@ -535,6 +700,7 @@ function ScanPageContent() {
           );
           return {
             ...r,
+            ledger_id: activeLedgerId,
             type: r.type || "expense",
             account_id: r.account_id || "acc-octopus",
             fx_rate:
@@ -573,6 +739,10 @@ function ScanPageContent() {
     setDuplicateWarning(null);
     setMathCheck(null);
     setPdfNotice(null);
+    setAutoDraftId(null);
+    setRoutedToInboxReason(null);
+    setQuickConfirmMode(false);
+    setShowFullForm(false);
     setBatchRows(null);
     setExtractError(null);
     setSaveError(null);
@@ -589,6 +759,29 @@ function ScanPageContent() {
         <h1 className="text-2xl font-semibold tracking-tight">{t.scan.title}</h1>
         <p className="text-sm text-muted-foreground">{t.scan.subtitle}</p>
       </div>
+
+      {stage === "idle" && (
+        <CoachCard
+          task="first_receipt"
+          when={shouldShowFirstScanCoach(onboarding)}
+          title={
+            lang === "en"
+              ? "Keep the receipt flat and well lit"
+              : "把小票放平，光线亮一点"
+          }
+        >
+          <p className="text-muted-foreground">
+            {lang === "en"
+              ? "Keep the total line in frame. Works with paper receipts, Octopus/Alipay screenshots, and PDF e-invoices."
+              : "金额那一行尽量完整入镜。纸质小票、八达通/支付宝截图、PDF 电子发票都可以直接传。"}
+          </p>
+          <p className="mt-2 font-mono text-[11px] text-foreground/80">
+            {lang === "en"
+              ? "① Snap or pick  ─  ② Auto-read  ─  ③ 1-tap save"
+              : "① 对准拍照 / 选文件  ─  ② 自动识别  ─  ③ 一键确认保存"}
+          </p>
+        </CoachCard>
+      )}
 
       {stage === "idle" && <QuickVoiceLog />}
 
@@ -691,6 +884,11 @@ function ScanPageContent() {
               <Loader2 className="h-4 w-4 animate-spin" />
               <span>{statusText}</span>
             </div>
+            <div className="flex flex-wrap justify-center gap-3 text-[11px] text-muted-foreground">
+              <span>{lang === "en" ? "✓ Finding merchant" : "✓ 识别商家"}</span>
+              <span>{lang === "en" ? "✓ Reading total" : "✓ 提取金额与日期"}</span>
+              <span>{lang === "en" ? "… Auditing math" : "… 核对小票小计"}</span>
+            </div>
           </CardContent>
         </Card>
       )}
@@ -769,6 +967,25 @@ function ScanPageContent() {
             </Card>
           )}
 
+          {routedToInboxReason && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-amber-400 bg-amber-50 p-3.5 text-xs text-amber-950">
+              <div className="flex items-start gap-2">
+                <Inbox className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
+                <span>{routedToInboxReason}</span>
+              </div>
+              <Button
+                asChild
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0 border-amber-400 bg-white text-xs text-amber-950"
+              >
+                <Link href="/inbox">
+                  {lang === "en" ? "Open Review Inbox →" : "去待确认箱处理 →"}
+                </Link>
+              </Button>
+            </div>
+          )}
+
           {extractError && (
             <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
               {extractError}
@@ -792,27 +1009,113 @@ function ScanPageContent() {
                   onSubmit={handleSaveBatch}
                   onCancel={handleReset}
                 />
-              ) : (
-                <ExpenseForm
-                  key={formKey}
-                  initialValues={initialValues}
-                  uncertainFields={uncertainFields}
-                  compactDefault={true}
-                  submitLabel={saving ? t.scan.saving : t.scan.saveBtn}
-                  isSubmitting={saving}
-                  onSubmit={handleSaveSingle}
-                  extraActions={
+              ) : quickConfirmMode && !showFullForm && initialValues.merchant_name ? (
+                <div className="space-y-4">
+                  <div className="flex items-baseline justify-between gap-3 rounded-xl bg-secondary/40 px-4 py-4">
+                    <div className="min-w-0">
+                      <p className="text-lg font-semibold truncate">
+                        {initialValues.merchant_name}
+                      </p>
+                      <p className="text-xs text-muted-foreground mt-0.5">
+                        {t.categories[initialValues.category || "other"]} ·{" "}
+                        {initialValues.transaction_date}
+                      </p>
+                    </div>
+                    <p className="text-2xl font-semibold font-mono shrink-0">
+                      {formatMoney(
+                        initialValues.total_amount || 0,
+                        initialValues.currency || primaryCurrency
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      disabled={saving}
+                      onClick={() =>
+                        void handleSaveSingle({
+                          type: initialValues.type || "expense",
+                          account_id: initialValues.account_id || "acc-octopus",
+                          merchant_name: initialValues.merchant_name || "",
+                          transaction_date:
+                            initialValues.transaction_date || getTodayISO(),
+                          total_amount: initialValues.total_amount || 0,
+                          currency: initialValues.currency || primaryCurrency,
+                          category: initialValues.category || "other",
+                          subcategory_id: initialValues.subcategory_id ?? null,
+                          items: initialValues.items ?? [],
+                          notes: initialValues.notes ?? "",
+                          tags: initialValues.tags ?? [],
+                          is_warranty: Boolean(initialValues.is_warranty),
+                          warranty_months: initialValues.warranty_months ?? 0,
+                        })
+                      }
+                      className="flex-1 h-11 text-sm font-medium"
+                    >
+                      {saving
+                        ? t.scan.saving
+                        : lang === "en"
+                          ? "Save it"
+                          : "就这样，记下来"}
+                    </Button>
                     <Button
                       type="button"
                       variant="outline"
                       onClick={handleReset}
                       disabled={saving}
-                      className="h-10"
+                      className="h-11"
                     >
                       {t.scan.retake}
                     </Button>
-                  }
-                />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowFullForm(true)}
+                    className="flex w-full items-center justify-center gap-1 py-1 text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    <span>
+                      {lang === "en"
+                        ? "More details (category, currency, notes, items)"
+                        : "其他信息（分类 / 币种 / 备注 / 明细）"}
+                    </span>
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {quickConfirmMode && (
+                    <button
+                      type="button"
+                      onClick={() => setShowFullForm(false)}
+                      className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      {lang === "en" ? "Back to 1-tap summary" : "收起回极简确认卡"}
+                    </button>
+                  )}
+                  <ExpenseForm
+                    key={formKey}
+                    initialValues={initialValues}
+                    uncertainFields={uncertainFields}
+                    compactDefault={true}
+                    submitLabel={saving ? t.scan.saving : t.scan.saveBtn}
+                    isSubmitting={saving}
+                    onSubmit={handleSaveSingle}
+                    extraActions={
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={handleReset}
+                        disabled={saving}
+                        className="h-10"
+                      >
+                        {t.scan.retake}
+                      </Button>
+                    }
+                  />
+                </div>
               )}
             </CardContent>
           </Card>
@@ -821,24 +1124,78 @@ function ScanPageContent() {
 
       {stage === "saved" && (
         <Card className="border-border shadow-none">
-          <CardContent className="flex flex-col items-center justify-center gap-4 py-12 text-center">
+          <CardContent className="flex flex-col items-center justify-center gap-4 py-10 text-center">
             <CheckCircle2 className="h-10 w-10 text-emerald-600" />
-            <p className="text-lg font-semibold">
-              {savedOfflinePending
-                ? lang === "en"
-                  ? "Saved offline — will auto-scan when online!"
-                  : "已暂存到本地离线队列，联网后将自动识别！"
-                : savedCount > 1
-                  ? t.scan.savedBatchSuccess.replace(
-                      "{count}",
-                      String(savedCount)
-                    )
-                  : t.scan.savedSuccess}
-            </p>
-            <div className="flex flex-wrap justify-center gap-2 pt-2">
+            <div className="space-y-1">
+              <p className="text-lg font-semibold">
+                {savedOfflinePending
+                  ? lang === "en"
+                    ? "Saved offline — will auto-scan when online!"
+                    : "已暂存到本地离线队列，联网后将自动识别！"
+                  : savedCount > 1
+                    ? t.scan.savedBatchSuccess.replace(
+                        "{count}",
+                        String(savedCount)
+                      )
+                    : lang === "en"
+                      ? "Saved"
+                      : "已记录"}
+              </p>
+              {lastSavedSummary && savedCount === 1 && !savedOfflinePending && (
+                <p className="text-sm text-muted-foreground font-mono">
+                  {lastSavedSummary.merchant} ·{" "}
+                  {formatMoney(lastSavedSummary.amount, lastSavedSummary.currency)}
+                </p>
+              )}
+            </div>
+
+            {/* L1 Step 4 Aha Next-Steps Card */}
+            {!savedOfflinePending && (
+              <div className="w-full max-w-sm divide-y divide-border rounded-xl border border-border bg-secondary/25 text-left text-xs overflow-hidden">
+                {savedRealCount < 3 && (
+                  <div className="flex items-center justify-between px-3.5 py-2.5">
+                    <span>
+                      {lang === "en"
+                        ? `${3 - savedRealCount} more to unlock your weekly summary`
+                        : `再记 ${3 - savedRealCount} 笔，解锁「本周小结」`}
+                    </span>
+                    <span className="font-mono tracking-widest">
+                      {"●".repeat(Math.min(3, savedRealCount))}
+                      {"○".repeat(Math.max(0, 3 - savedRealCount))}
+                    </span>
+                  </div>
+                )}
+                <Link
+                  href="/settings"
+                  className="flex items-center justify-between px-3.5 py-2.5 hover:bg-secondary/60 transition-colors"
+                >
+                  <span>
+                    {lang === "en"
+                      ? "Set a monthly budget (30s)"
+                      : "设一个本月预算（30 秒）"}
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
+                </Link>
+                <Link
+                  href="/reconcile"
+                  className="flex items-center justify-between px-3.5 py-2.5 hover:bg-secondary/60 transition-colors"
+                >
+                  <span>
+                    {lang === "en"
+                      ? "See how month-end checking works"
+                      : "月底怎么核对账单？先看一眼"}
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
+                </Link>
+              </div>
+            )}
+
+            <div className="flex flex-wrap justify-center gap-2 pt-1">
               <Button onClick={handleReset}>{t.scan.scanAnother}</Button>
               <Button variant="outline" asChild>
-                <Link href="/expenses">{t.scan.viewExpenses}</Link>
+                <Link href="/dashboard">
+                  {lang === "en" ? "View Ledger" : "看看账本"}
+                </Link>
               </Button>
             </div>
           </CardContent>

@@ -462,10 +462,13 @@ export async function localDeleteExpense(
     db.receipt_images,
     db.sync_queue,
     async () => {
-      if (cloudSyncEnabled && existing.sync_status === "synced") {
+      // Always write a soft-delete tombstone if this record was ever synced to cloud,
+      // even if cloudSyncEnabled is temporarily turned off (prevents resurrection on re-enable).
+      if (existing.sync_status === "synced" || (cloudSyncEnabled && existing.user_id !== "local")) {
         await db.expenses.update(id, {
           is_deleted: true,
           sync_status: "pending",
+          version: (existing.version ?? 1) + 1,
           updated_at: now,
         });
         await db.sync_queue.add({

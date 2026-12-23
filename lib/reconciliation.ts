@@ -74,6 +74,95 @@ export function scoreReconciliationMatch(
   return score;
 }
 
+/**
+ * Hungarian (Kuhn-Munkres) algorithm for maximum-weight bipartite assignment.
+ * Guarantees globally optimal pairing across all transactions and receipts so an
+ * earlier mismatch/ambiguous row never greedily steals an exact receipt from a later row.
+ * Returns Map<rowIndex, colIndex> for edges with weight > 0.
+ */
+function solveMaxWeightAssignment(weights: number[][]): Map<number, number> {
+  const rows = weights.length;
+  if (rows === 0) return new Map();
+  const cols = weights[0]?.length ?? 0;
+  if (cols === 0) return new Map();
+
+  const n = Math.max(rows, cols);
+  let maxW = 0;
+  for (let i = 0; i < rows; i++) {
+    for (let j = 0; j < cols; j++) {
+      if (weights[i][j] > maxW) maxW = weights[i][j];
+    }
+  }
+  if (maxW <= 0) return new Map();
+
+  // Convert max-weight to min-cost on an n x n padded matrix (1-indexed for clean Kuhn-Munkres)
+  const cost: number[][] = Array.from({ length: n + 1 }, () =>
+    new Array<number>(n + 1).fill(maxW)
+  );
+  for (let i = 0; i < rows; i++) {
+    for (let j = 0; j < cols; j++) {
+      const w = Math.max(0, weights[i][j]);
+      cost[i + 1][j + 1] = maxW - w;
+    }
+  }
+
+  const u = new Array<number>(n + 1).fill(0);
+  const v = new Array<number>(n + 1).fill(0);
+  const p = new Array<number>(n + 1).fill(0);
+  const way = new Array<number>(n + 1).fill(0);
+
+  for (let i = 1; i <= n; i++) {
+    p[0] = i;
+    let j0 = 0;
+    const minv = new Array<number>(n + 1).fill(Infinity);
+    const used = new Array<boolean>(n + 1).fill(false);
+    do {
+      used[j0] = true;
+      const i0 = p[j0];
+      let delta = Infinity;
+      let j1 = 0;
+      for (let j = 1; j <= n; j++) {
+        if (!used[j]) {
+          const cur = cost[i0][j] - u[i0] - v[j];
+          if (cur < minv[j]) {
+            minv[j] = cur;
+            way[j] = j0;
+          }
+          if (minv[j] < delta) {
+            delta = minv[j];
+            j1 = j;
+          }
+        }
+      }
+      for (let j = 0; j <= n; j++) {
+        if (used[j]) {
+          u[p[j]] += delta;
+          v[j] -= delta;
+        } else {
+          minv[j] -= delta;
+        }
+      }
+      j0 = j1;
+    } while (p[j0] !== 0);
+
+    do {
+      const j1 = way[j0];
+      p[j0] = p[j1];
+      j0 = j1;
+    } while (j0 !== 0);
+  }
+
+  const assignment = new Map<number, number>();
+  for (let j = 1; j <= cols; j++) {
+    const rowIdx = p[j] - 1;
+    const colIdx = j - 1;
+    if (rowIdx >= 0 && rowIdx < rows && weights[rowIdx][colIdx] > 0) {
+      assignment.set(rowIdx, colIdx);
+    }
+  }
+  return assignment;
+}
+
 function explainMatch(
   txn: StatementTxn,
   exp: Expense,
@@ -117,6 +206,51 @@ function explainMatch(
   };
 }
 
+/**
+ * Deterministic full-pool two-pointer 2-sum & 3-sum combo matcher (O(n^2), zero arbitrary slicing).
+ */
+function findDeterministicCombo(pool: Expense[], target: number): Expense[] | null {
+  if (pool.length < 2) return null;
+  // Sort deterministically by amount ascending, then id ascending
+  const sorted = [...pool].sort(
+    (a, b) => a.total_amount - b.total_amount || a.id.localeCompare(b.id)
+  );
+  const tol = 0.02;
+
+  // 1) Two-pointer 2-sum
+  let l = 0;
+  let r = sorted.length - 1;
+  while (l < r) {
+    const sum = sorted[l].total_amount + sorted[r].total_amount;
+    if (Math.abs(sum - target) <= tol) {
+      return [sorted[l], sorted[r]];
+    }
+    if (sum < target) l++;
+    else r--;
+  }
+
+  // 2) Fixed-one + two-pointer 3-sum across the ENTIRE sorted pool
+  if (sorted.length >= 3) {
+    for (let i = 0; i < sorted.length - 2; i++) {
+      let lo = i + 1;
+      let hi = sorted.length - 1;
+      while (lo < hi) {
+        const sum =
+          sorted[i].total_amount +
+          sorted[lo].total_amount +
+          sorted[hi].total_amount;
+        if (Math.abs(sum - target) <= tol) {
+          return [sorted[i], sorted[lo], sorted[hi]];
+        }
+        if (sum < target) lo++;
+        else hi--;
+      }
+    }
+  }
+
+  return null;
+}
+
 export interface ReconciliationCandidate {
   txn: StatementTxn;
   bestExpense: Expense | null;
@@ -143,12 +277,11 @@ export function computeReconciliation(
 }
 
 /**
- * Reconciliation 2.0 (Two-Way + Explainable Diff + Many-to-One Combo Matching):
- * - auto_matched:    score >= 80 and exact amount (< 0.01 diff)
- * - amount_mismatch: same merchant/date window (score >= 55) but amount differs (tip/FX/discount)
- * - pending_review:  score 55..79 exact amount OR 2-3 receipt combo summing to 1 statement txn
- * - unmatched:       statement has txn, ledger has none (missing receipt)
- * - ledgerOnlyExpenses: ledger has expense in statement date range, statement has none
+ * Reconciliation 2.0 (Global Optimal Hungarian Assignment + Explainable Diff + Full Sorted Combo Match):
+ * - Already-confirmed matches are locked first.
+ * - Remaining transactions and receipts are globally matched via maximum-weight bipartite assignment
+ *   so an earlier mismatch NEVER steals an exact receipt from a later transaction.
+ * - Remaining unmatched transactions run full-pool sorted two-pointer 2-sum / 3-sum combo matching.
  */
 export function computeTwoWayReconciliation(
   txns: StatementTxn[],
@@ -157,20 +290,24 @@ export function computeTwoWayReconciliation(
   const activeExpenses = expenses.filter(
     (e) => !e.is_deleted && (e.type ?? "expense") === "expense"
   );
-  const usedExpenseIds = new Set<string>();
+  const confirmedExpenseIds = new Set<string>();
+  const statementResults: ReconciliationCandidate[] = new Array(txns.length);
+  const openTxnIndices: number[] = [];
 
-  const statementResults: ReconciliationCandidate[] = txns.map((txn) => {
+  // Pass 0: Lock user-confirmed matches first
+  for (let i = 0; i < txns.length; i++) {
+    const txn = txns[i];
     if (txn.match_status === "matched" && txn.matched_expense_id) {
       const matched =
         activeExpenses.find((e) => e.id === txn.matched_expense_id) ?? null;
-      if (matched) usedExpenseIds.add(matched.id);
+      if (matched) confirmedExpenseIds.add(matched.id);
       if (txn.matched_expense_ids?.length) {
-        for (const id of txn.matched_expense_ids) usedExpenseIds.add(id);
+        for (const id of txn.matched_expense_ids) confirmedExpenseIds.add(id);
       }
       const diff = matched
         ? Number(Math.abs(txn.amount - matched.total_amount).toFixed(2))
         : 0;
-      return {
+      statementResults[i] = {
         txn,
         bestExpense: matched,
         score: txn.match_score ?? 100,
@@ -179,114 +316,81 @@ export function computeTwoWayReconciliation(
         reasonEn: txn.match_reason || "Confirmed match",
         bucket: "auto_matched",
       };
+    } else {
+      openTxnIndices.push(i);
     }
+  }
 
-    let best: Expense | null = null;
-    let bestScore = -1;
-
-    for (const exp of activeExpenses) {
-      if (usedExpenseIds.has(exp.id)) continue;
+  // Pass 1: Global optimal maximum-weight bipartite assignment over open txns x open expenses
+  const openExpenses = activeExpenses.filter((e) => !confirmedExpenseIds.has(e.id));
+  const weights: number[][] = openTxnIndices.map((txnIdx) => {
+    const txn = txns[txnIdx];
+    return openExpenses.map((exp) => {
       const s = scoreReconciliationMatch(txn, exp);
-      if (s > bestScore) {
-        bestScore = s;
-        best = exp;
-      }
-    }
+      if (s < 55) return 0;
+      const exactBonus = Math.abs(txn.amount - exp.total_amount) < 0.01 ? 10 : 0;
+      return s + exactBonus;
+    });
+  });
 
-    if (best && bestScore >= 55) {
+  const assignment = solveMaxWeightAssignment(weights);
+  const matchedOrSuggestedExpenseIds = new Set<string>(confirmedExpenseIds);
+
+  for (let r = 0; r < openTxnIndices.length; r++) {
+    const txnIdx = openTxnIndices[r];
+    const txn = txns[txnIdx];
+    const colIdx = assignment.get(r);
+
+    if (colIdx !== undefined) {
+      const best = openExpenses[colIdx];
+      const score = scoreReconciliationMatch(txn, best);
       const diff = Number(Math.abs(txn.amount - best.total_amount).toFixed(2));
       const { reasonZh, reasonEn } = explainMatch(txn, best, diff);
-      if (bestScore >= 80 && diff < 0.01) {
-        usedExpenseIds.add(best.id);
-        return {
-          txn,
-          bestExpense: best,
-          score: bestScore,
-          amountDiff: diff,
-          reasonZh,
-          reasonEn,
-          bucket: "auto_matched",
-        };
-      }
-      if (diff >= 0.01) {
-        usedExpenseIds.add(best.id);
-        return {
-          txn,
-          bestExpense: best,
-          score: bestScore,
-          amountDiff: diff,
-          reasonZh,
-          reasonEn,
-          bucket: "amount_mismatch",
-        };
-      }
-      usedExpenseIds.add(best.id);
-      return {
+      matchedOrSuggestedExpenseIds.add(best.id);
+
+      const bucket: ReconciliationCandidate["bucket"] =
+        score >= 80 && diff < 0.01
+          ? "auto_matched"
+          : diff >= 0.01
+            ? "amount_mismatch"
+            : "pending_review";
+
+      statementResults[txnIdx] = {
         txn,
         bestExpense: best,
-        score: bestScore,
+        score,
         amountDiff: diff,
         reasonZh,
         reasonEn,
-        bucket: "pending_review",
+        bucket,
+      };
+    } else {
+      statementResults[txnIdx] = {
+        txn,
+        bestExpense: null,
+        score: 0,
+        amountDiff: 0,
+        bucket: "unmatched",
       };
     }
+  }
 
-    return {
-      txn,
-      bestExpense: null,
-      score: Math.max(0, bestScore),
-      amountDiff: 0,
-      bucket: "unmatched",
-    };
-  });
-
-  // Pass 2: Many-to-one combo matching (2 or 3 unused receipts within ±1 day summing to 1 statement txn)
+  // Pass 2: Deterministic full-pool sorted combo matching (2-sum & 3-sum)
   for (let idx = 0; idx < statementResults.length; idx++) {
     const item = statementResults[idx];
     if (item.bucket !== "unmatched") continue;
 
     const pool = activeExpenses.filter(
       (e) =>
-        !usedExpenseIds.has(e.id) &&
+        !matchedOrSuggestedExpenseIds.has(e.id) &&
         dayDiff(item.txn.txn_time, e.transaction_date) <= 1 &&
         e.total_amount > 0 &&
         e.total_amount < item.txn.amount
     );
 
-    let foundCombo: Expense[] | null = null;
-
-    // Try pairs (2 receipts = 1 statement txn)
-    for (let i = 0; i < pool.length && !foundCombo; i++) {
-      for (let j = i + 1; j < pool.length; j++) {
-        if (Math.abs(pool[i].total_amount + pool[j].total_amount - item.txn.amount) <= 0.02) {
-          foundCombo = [pool[i], pool[j]];
-          break;
-        }
-      }
-    }
-
-    // Try triples (3 receipts = 1 statement txn, bounded to first 15 pool items for O(1) speed)
-    if (!foundCombo && pool.length >= 3) {
-      const capped = pool.slice(0, 15);
-      for (let i = 0; i < capped.length && !foundCombo; i++) {
-        for (let j = i + 1; j < capped.length && !foundCombo; j++) {
-          for (let k = j + 1; k < capped.length; k++) {
-            const sum =
-              capped[i].total_amount +
-              capped[j].total_amount +
-              capped[k].total_amount;
-            if (Math.abs(sum - item.txn.amount) <= 0.02) {
-              foundCombo = [capped[i], capped[j], capped[k]];
-              break;
-            }
-          }
-        }
-      }
-    }
-
+    const foundCombo = findDeterministicCombo(pool, item.txn.amount);
     if (foundCombo) {
-      for (const e of foundCombo) usedExpenseIds.add(e.id);
+      for (const e of foundCombo) matchedOrSuggestedExpenseIds.add(e.id);
       statementResults[idx] = {
         ...item,
         bestExpense: foundCombo[0],
@@ -300,7 +404,7 @@ export function computeTwoWayReconciliation(
     }
   }
 
-  // Compute statement date window for reverse (ledger-only) detection
+  // Reverse (ledger-only) detection within statement date window
   const txnDates = txns
     .map((t) => t.txn_time.slice(0, 10))
     .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
@@ -312,7 +416,7 @@ export function computeTwoWayReconciliation(
     const maxDate = txnDates[txnDates.length - 1];
     ledgerOnlyExpenses = activeExpenses.filter(
       (e) =>
-        !usedExpenseIds.has(e.id) &&
+        !matchedOrSuggestedExpenseIds.has(e.id) &&
         e.match_status !== "matched" &&
         e.match_status !== "ignored" &&
         e.transaction_date >= minDate &&

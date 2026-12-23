@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { resolveTextProvider } from "@/lib/ai-provider";
+import { verifyApiToken, verifySameOrigin } from "@/lib/api-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
@@ -17,6 +18,13 @@ export async function POST(request: Request) {
       windowMs: 10 * 60 * 1000,
     });
     if (rateLimited) return rateLimited;
+
+    if (!verifySameOrigin(request) || !verifyApiToken(request.headers.get("x-rt-token"))) {
+      return NextResponse.json(
+        { success: false, error: "Invalid or expired request token. Please refresh." },
+        { status: 403 }
+      );
+    }
 
     const config = resolveTextProvider();
     if (!config) {

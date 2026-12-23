@@ -36,7 +36,7 @@ type InsightTab = "prices" | "subscriptions" | "warranty";
 
 export default function InsightsPage() {
   const { t, lang } = useI18n();
-  const { primaryCurrency, rates } = useLocalApp();
+  const { primaryCurrency, rates, activeLedgerId } = useLocalApp();
 
   const [tab, setTab] = useState<InsightTab>("prices");
   const [itemQuery, setItemQuery] = useState("");
@@ -47,9 +47,14 @@ export default function InsightsPage() {
         db.expenses
           .orderBy("transaction_date")
           .reverse()
-          .filter((e) => !e.is_deleted)
+          .filter(
+            (e) =>
+              !e.is_deleted &&
+              (e.ledger_id || "local-default") === activeLedgerId &&
+              e.status !== "draft"
+          )
           .toArray(),
-      []
+      [activeLedgerId]
     ) ?? [];
 
   // 1. Item-level Price Tracker data
