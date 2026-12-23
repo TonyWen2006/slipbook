@@ -1,7 +1,7 @@
 import type { Dictionary } from "./zh";
 
 export const en: Dictionary = {
-  appName: "Receipt Tracker",
+  appName: "Slipbook",
   appTagline: "Local-First Receipt Ledger",
   nav: {
     dashboard: "Dashboard",

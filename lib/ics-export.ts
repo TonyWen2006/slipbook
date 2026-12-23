@@ -23,7 +23,7 @@ export function buildIcsCalendar(events: CalendarReminderEvent[]): string {
     const safeDesc = ev.description.replace(/[\r\n]/g, "\\n");
     return [
       "BEGIN:VEVENT",
-      `UID:${ev.uid}@receipt-tracker`,
+      `UID:${ev.uid}@slipbook`,
       `DTSTAMP:${stamp}`,
       `DTSTART;VALUE=DATE:${dt}`,
       `SUMMARY:${safeTitle}`,
@@ -35,7 +35,7 @@ export function buildIcsCalendar(events: CalendarReminderEvent[]): string {
   return [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
-    "PRODID:-//Receipt Tracker//Reminders//EN",
+    "PRODID:-//Slipbook//Reminders//EN",
     "CALSCALE:GREGORIAN",
     ...blocks,
     "END:VCALENDAR",
@@ -44,7 +44,7 @@ export function buildIcsCalendar(events: CalendarReminderEvent[]): string {
 
 export function downloadIcsReminders(
   events: CalendarReminderEvent[],
-  filename = "receipt-tracker-reminders.ics"
+  filename = "slipbook-reminders.ics"
 ): void {
   const content = buildIcsCalendar(events);
   const blob = new Blob([content], { type: "text/calendar;charset=utf-8" });

@@ -62,7 +62,7 @@ export function exportExpensesJson(expenses: Expense[]): void {
   });
   downloadBlob(
     blob,
-    `receipt-tracker-backup-${new Date().toISOString().slice(0, 10)}.json`
+    `slipbook-backup-${new Date().toISOString().slice(0, 10)}.json`
   );
 }
 

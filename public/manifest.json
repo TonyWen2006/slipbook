@@ -1,6 +1,6 @@
 {
-  "name": "Receipt Tracker",
-  "short_name": "Receipts",
+  "name": "Slipbook",
+  "short_name": "Slipbook",
   "description": "Local-first receipt ledger, bill reconciliation and expense tracker",
   "start_url": "/dashboard",
   "scope": "/",

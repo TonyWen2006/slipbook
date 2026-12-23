@@ -1,6 +1,6 @@
 export const zh = {
-  appName: "Receipt Tracker",
-  appTagline: "简洁本地收据账本",
+  appName: "Slipbook",
+  appTagline: "简洁本地票据账本",
   nav: {
     dashboard: "看板",
     scan: "记一笔",

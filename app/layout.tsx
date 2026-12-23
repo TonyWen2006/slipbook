@@ -13,14 +13,14 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  title: "Receipt Tracker — Local-First Receipt & Expense Ledger",
+  title: "Slipbook — Local-First Receipt & Expense Ledger",
   description:
     "Offline-ready local-first receipt scanner, bill importer, reconciliation, and personal expense ledger.",
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
-    title: "Receipts",
+    title: "Slipbook",
   },
   formatDetection: {
     telephone: false,

@@ -106,9 +106,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             className="flex items-center gap-2.5 font-semibold tracking-tight"
           >
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-bold shadow-xs">
-              RT
+              SB
             </span>
-            <span className="text-sm sm:text-[15px]">Receipt Tracker</span>
+            <span className="text-sm sm:text-[15px]">Slipbook</span>
           </Link>
 
           <nav className="hidden md:flex items-center gap-1 rounded-full bg-secondary/70 p-1">

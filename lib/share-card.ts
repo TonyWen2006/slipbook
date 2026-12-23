@@ -34,7 +34,7 @@ export async function downloadMonthlyShareCard(data: ShareCardData): Promise<voi
   // Brand header
   ctx.fillStyle = "#0a0a0a";
   ctx.font = "700 34px system-ui, -apple-system, sans-serif";
-  ctx.fillText("RECEIPT TRACKER", 80, 100);
+  ctx.fillText("SLIPBOOK", 80, 100);
 
   ctx.fillStyle = "#71717a";
   ctx.font = "500 28px system-ui, -apple-system, sans-serif";
@@ -108,11 +108,11 @@ export async function downloadMonthlyShareCard(data: ShareCardData): Promise<voi
   // Footer
   ctx.fillStyle = "#a1a1aa";
   ctx.font = "500 22px system-ui, -apple-system, sans-serif";
-  ctx.fillText("Receipt Tracker · Local-First Ledger · rt-self-three.vercel.app", 80, 1305);
+  ctx.fillText("Slipbook · Local-First Ledger · slipbook-tonywens-projects.vercel.app", 80, 1305);
 
   canvas.toBlob((blob) => {
     if (blob) {
-      downloadBlob(blob, `receipt-tracker-${data.monthLabel}.png`);
+      downloadBlob(blob, `slipbook-${data.monthLabel}.png`);
     }
   }, "image/png");
 }

@@ -97,7 +97,7 @@ function LoginFormContent() {
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <span className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-primary-foreground text-xs font-bold">
-              RT
+              SB
             </span>
             <span className="font-semibold tracking-tight">{t.appName}</span>
           </div>
