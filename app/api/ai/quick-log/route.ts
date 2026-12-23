@@ -11,7 +11,7 @@ import {
 export const runtime = "nodejs";
 
 const QuickLogSchema = z.object({
-  merchant_name: z.string().trim().min(1),
+  merchant_name: z.string().trim().catch(""),
   date: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/)
@@ -63,6 +63,7 @@ export async function POST(request: Request) {
 Today is ${getTodayISO()}. Default currency is ${defaultCurrency}.
 Categories: ${EXPENSE_CATEGORIES.join(", ")}.
 Currencies: ${CURRENCIES.join(", ")}.
+Rule: "merchant_name" MUST be non-empty. If no store name is mentioned (e.g. "午饭 45"), use the meal/item description (e.g. "午饭") as merchant_name.
 Return ONLY JSON:
 {"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"currency":"${defaultCurrency}","category":"food","notes":"","tags":[]}`,
         },
@@ -106,7 +107,16 @@ Return ONLY JSON:
       );
     }
 
-    return NextResponse.json({ success: true, data: parsed.data });
+    const data = {
+      ...parsed.data,
+      merchant_name:
+        parsed.data.merchant_name ||
+        parsed.data.notes ||
+        text.replace(/\d+(?:\.\d+)?/g, "").trim() ||
+        "Expense",
+    };
+
+    return NextResponse.json({ success: true, data });
   } catch (err) {
     return NextResponse.json(
       {
