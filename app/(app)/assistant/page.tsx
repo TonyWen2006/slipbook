@@ -1,0 +1,329 @@
+"use client";
+
+import React, { useState } from "react";
+import { Send, Sparkles, Loader2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent } from "@/components/ui/card";
+import { db } from "@/lib/db/dexie";
+import { convertAmount } from "@/lib/exchange-rates";
+import {
+  CATEGORY_BADGE_STYLES,
+  formatMoney,
+  type Expense,
+} from "@/lib/types/expense";
+import { useI18n } from "@/lib/i18n";
+import { useLocalApp } from "@/lib/local-mode";
+import { cn } from "@/lib/utils";
+
+interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  matchedExpenses?: Expense[];
+}
+
+interface QueryFilter {
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  category?: string | null;
+  merchant?: string | null;
+  keyword?: string | null;
+  sortBy?: "date_desc" | "amount_desc" | "amount_asc";
+  limit?: number;
+}
+
+export default function AssistantPage() {
+  const { t, lang } = useI18n();
+  const { primaryCurrency, rates, isOnline } = useLocalApp();
+
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  const suggestions =
+    lang === "en"
+      ? [
+          "How much did I spend on food this month?",
+          "What was my largest single expense?",
+          "How much have I spent at McDonald's?",
+        ]
+      : [
+          "我这个月餐饮一共花了多少钱？",
+          "我最大的一笔支出是哪天、花了多少？",
+          "我在麦当劳一共花了多少钱？",
+        ];
+
+  const handleAsk = async (questionText: string) => {
+    const q = questionText.trim();
+    if (!q || loading) return;
+
+    const userMsg: ChatMessage = {
+      id: crypto.randomUUID(),
+      role: "user",
+      content: q,
+    };
+    setMessages((prev) => [...prev, userMsg]);
+    setInput("");
+    setLoading(true);
+
+    try {
+      if (!isOnline) {
+        throw new Error(
+          lang === "en"
+            ? "AI Chat requires an internet connection."
+            : "自然语言查账需要联网使用。"
+        );
+      }
+
+      // Step 1: Text-to-Filter (AI returns structured filter parameters)
+      const planRes = await fetch("/api/ai/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "plan", question: q, lang }),
+      });
+      const planJson = await planRes.json();
+      if (!planRes.ok || !planJson.success) {
+        throw new Error(planJson.error || "Query planning failed");
+      }
+
+      const filter: QueryFilter = planJson.filter ?? {};
+
+      // Step 2: Execute exact deterministic query locally on Dexie (zero LLM math error!)
+      const all = await db.expenses
+        .filter((e) => !e.is_deleted)
+        .toArray();
+
+      let matched = all.filter((e) => {
+        if (filter.dateFrom && e.transaction_date < filter.dateFrom) return false;
+        if (filter.dateTo && e.transaction_date > filter.dateTo) return false;
+        if (filter.category && e.category !== filter.category) return false;
+        if (
+          filter.merchant &&
+          !e.merchant_name
+            .toLowerCase()
+            .includes(filter.merchant.toLowerCase())
+        ) {
+          return false;
+        }
+        if (filter.keyword) {
+          const kw = filter.keyword.toLowerCase();
+          const hit =
+            e.merchant_name.toLowerCase().includes(kw) ||
+            e.notes.toLowerCase().includes(kw) ||
+            e.tags.some((tg) => tg.toLowerCase().includes(kw)) ||
+            e.items.some((it) => it.name.toLowerCase().includes(kw));
+          if (!hit) return false;
+        }
+        return true;
+      });
+
+      const sortBy = filter.sortBy || "date_desc";
+      matched = matched.sort((a, b) => {
+        if (sortBy === "amount_desc") {
+          return (
+            convertAmount(b.total_amount, b.currency, primaryCurrency, rates) -
+            convertAmount(a.total_amount, a.currency, primaryCurrency, rates)
+          );
+        }
+        if (sortBy === "amount_asc") {
+          return (
+            convertAmount(a.total_amount, a.currency, primaryCurrency, rates) -
+            convertAmount(b.total_amount, b.currency, primaryCurrency, rates)
+          );
+        }
+        return b.transaction_date.localeCompare(a.transaction_date);
+      });
+
+      const totalConverted = Number(
+        matched
+          .reduce(
+            (sum, e) =>
+              sum +
+              convertAmount(e.total_amount, e.currency, primaryCurrency, rates),
+            0
+          )
+          .toFixed(2)
+      );
+
+      const topList = matched.slice(0, Math.min(filter.limit || 10, 10));
+
+      const stats = {
+        appliedFilter: filter,
+        primaryCurrency,
+        totalMatchedCount: matched.length,
+        totalAmountConverted: totalConverted,
+        topExpenses: topList.map((e) => ({
+          merchant: e.merchant_name,
+          date: e.transaction_date,
+          amount: e.total_amount,
+          currency: e.currency,
+          category: e.category,
+        })),
+      };
+
+      // Step 3: Let AI summarize the exact numbers into a crisp natural-language reply
+      const ansRes = await fetch("/api/ai/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "answer", question: q, stats, lang }),
+      });
+      const ansJson = await ansRes.json();
+      if (!ansRes.ok || !ansJson.success) {
+        throw new Error(ansJson.error || "Failed to generate answer");
+      }
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: ansJson.reply,
+          matchedExpenses: topList.slice(0, 5),
+        },
+      ]);
+    } catch (err) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content:
+            err instanceof Error
+              ? err.message
+              : "Something went wrong. Please try again.",
+        },
+      ]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-2xl space-y-5">
+      <div className="space-y-1">
+        <div className="flex items-center gap-2">
+          <Sparkles className="h-5 w-5 text-indigo-500" />
+          <h1 className="text-2xl font-semibold tracking-tight">
+            {lang === "en" ? "Chat with Receipts" : "AI 自然语言查账"}
+          </h1>
+        </div>
+        <p className="text-sm text-muted-foreground">
+          {lang === "en"
+            ? "Ask anything about your expenses — exact math is computed locally on your device."
+            : "直接用自然语言提问，AI 生成查询条件并在本地数据库精准计算，零幻觉出数。"}
+        </p>
+      </div>
+
+      {/* Suggestion Chips */}
+      {messages.length === 0 && (
+        <div className="flex flex-wrap gap-2">
+          {suggestions.map((s) => (
+            <button
+              key={s}
+              type="button"
+              onClick={() => void handleAsk(s)}
+              className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-left hover:bg-secondary transition-colors"
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Conversation Thread */}
+      <div className="space-y-4">
+        {messages.map((msg) => (
+          <div
+            key={msg.id}
+            className={cn(
+              "space-y-2",
+              msg.role === "user" ? "flex justify-end" : ""
+            )}
+          >
+            <div
+              className={cn(
+                "rounded-xl px-4 py-2.5 text-sm leading-relaxed max-w-[88%]",
+                msg.role === "user"
+                  ? "bg-primary text-primary-foreground"
+                  : "border border-border bg-card text-foreground"
+              )}
+            >
+              {msg.content}
+            </div>
+
+            {msg.matchedExpenses && msg.matchedExpenses.length > 0 && (
+              <div className="space-y-1.5 pl-1">
+                {msg.matchedExpenses.map((e) => (
+                  <Card
+                    key={e.id}
+                    className="border-border shadow-none py-2.5 px-3.5"
+                  >
+                    <CardContent className="flex items-center justify-between gap-2 p-0 text-xs">
+                      <div className="min-w-0 flex items-center gap-2">
+                        <span className="font-medium truncate">
+                          {e.merchant_name}
+                        </span>
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "text-[10px]",
+                            CATEGORY_BADGE_STYLES[e.category]
+                          )}
+                        >
+                          {t.categories[e.category]}
+                        </Badge>
+                        <span className="font-mono text-muted-foreground">
+                          {e.transaction_date}
+                        </span>
+                      </div>
+                      <span className="font-mono font-semibold shrink-0">
+                        {formatMoney(e.total_amount, e.currency)}
+                      </span>
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+
+        {loading && (
+          <div className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            {lang === "en" ? "Querying local database..." : "正在检索本地账单..."}
+          </div>
+        )}
+      </div>
+
+      {/* Input Bar */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void handleAsk(input);
+        }}
+        className="flex gap-2 pt-2"
+      >
+        <Input
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder={
+            lang === "en"
+              ? "Ask about your spending..."
+              : "输入你想查的账单问题..."
+          }
+          disabled={loading}
+          className="h-10 flex-1"
+        />
+        <Button
+          type="submit"
+          disabled={loading || !input.trim()}
+          className="h-10 px-4"
+        >
+          <Send className="h-4 w-4" />
+        </Button>
+      </form>
+    </div>
+  );
+}

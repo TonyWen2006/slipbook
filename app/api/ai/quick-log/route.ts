@@ -1,0 +1,119 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { extractJsonString, resolveTextProvider } from "@/lib/ai-provider";
+import { checkRateLimit } from "@/lib/rate-limit";
+import {
+  CURRENCIES,
+  EXPENSE_CATEGORIES,
+  getTodayISO,
+} from "@/lib/types/expense";
+
+export const runtime = "nodejs";
+
+const QuickLogSchema = z.object({
+  merchant_name: z.string().trim().min(1),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .catch(getTodayISO()),
+  total_amount: z.coerce.number().finite().positive(),
+  currency: z.enum(CURRENCIES).catch("HKD"),
+  category: z.enum(EXPENSE_CATEGORIES).catch("other"),
+  notes: z.string().trim().catch(""),
+  tags: z.array(z.string()).catch([]),
+});
+
+export async function POST(request: Request) {
+  try {
+    const rateLimited = checkRateLimit(request, {
+      keyPrefix: "ai-quick-log",
+      limit: 40,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (rateLimited) return rateLimited;
+
+    const config = resolveTextProvider();
+    if (!config) {
+      return NextResponse.json(
+        { success: false, error: "AI API key is not configured." },
+        { status: 500 }
+      );
+    }
+
+    const body = await request.json();
+    const text = typeof body?.text === "string" ? body.text.trim() : "";
+    const defaultCurrency =
+      typeof body?.defaultCurrency === "string" ? body.defaultCurrency : "HKD";
+
+    if (!text) {
+      return NextResponse.json(
+        { success: false, error: "Please enter a sentence like '午饭 45'." },
+        { status: 400 }
+      );
+    }
+
+    const requestBody: Record<string, unknown> = {
+      model: config.model,
+      temperature: 0,
+      max_tokens: 400,
+      messages: [
+        {
+          role: "system",
+          content: `Parse a short spoken or typed expense note into strict JSON.
+Today is ${getTodayISO()}. Default currency is ${defaultCurrency}.
+Categories: ${EXPENSE_CATEGORIES.join(", ")}.
+Currencies: ${CURRENCIES.join(", ")}.
+Return ONLY JSON:
+{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"currency":"${defaultCurrency}","category":"food","notes":"","tags":[]}`,
+        },
+        { role: "user", content: text },
+      ],
+    };
+
+    if (config.provider === "deepseek") {
+      requestBody.thinking = { type: "disabled" };
+      requestBody.response_format = { type: "json_object" };
+    } else {
+      requestBody.enable_thinking = false;
+    }
+
+    const res = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    const json = await res.json();
+    if (!res.ok) {
+      return NextResponse.json(
+        { success: false, error: json?.error?.message || "AI parse failed" },
+        { status: 500 }
+      );
+    }
+
+    const raw = json?.choices?.[0]?.message?.content ?? "";
+    const parsed = QuickLogSchema.safeParse(JSON.parse(extractJsonString(raw)));
+    if (!parsed.success) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Could not parse an amount and description from your input.",
+        },
+        { status: 422 }
+      );
+    }
+
+    return NextResponse.json({ success: true, data: parsed.data });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: err instanceof Error ? err.message : "Quick log failed",
+      },
+      { status: 500 }
+    );
+  }
+}
