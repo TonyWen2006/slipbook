@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { extractJsonString, resolveVisionProvider } from "@/lib/ai-provider";
+import { verifyApiToken } from "@/lib/api-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 import {
   BatchReceiptExtractionSchema,
@@ -12,21 +13,22 @@ import {
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
+export const PROMPT_VERSION = "v2.1";
 
 const SYSTEM_PROMPT = `You are a fast, high-precision receipt and billing-statement extractor.
 The image may be EITHER:
 1) A single paper/digital receipt (extract 1 expense with its line items), OR
-2) A multi-transaction list / statement screenshot (e.g. Octopus 八達通, Alipay, WeChat Pay, Apple Pay, Bank statement — extract EVERY expense row).
+2) A multi-transaction list / statement screenshot (e.g. Octopus 八達通, Alipay, WeChat Pay, Apple Pay, Bank statement — extract up to 30 expense rows).
 
 Rules:
 - Skip income, top-ups, transfers-in, and refunds (positive "+" amounts like 轉賬/增值/充值/退款).
-- For multi-transaction statement lists, keep "items": [] (do not duplicate the merchant name into items).
-- For a single receipt with itemized products, extract each line item.
+- For multi-transaction statement lists, keep "items": [] (do not duplicate merchant name into items).
+- For a single itemized receipt, extract line items cleanly.
 - Supported currencies: ${CURRENCIES.join(", ")} (default "HKD" for Hong Kong merchants/Octopus, "CNY" for Mainland China).
 - Supported categories: ${EXPENSE_CATEGORIES.join(", ")}.
-- Set "is_warranty": true and "warranty_months": 12 (or stated warranty period) ONLY if the receipt is for electronics, appliances, gadgets, watches, or major durable goods (e.g. Apple, Sony, Dyson, Nike/high-value electronics). Otherwise false / 0.
-- If a field (like a cut-off date at the bottom of a screenshot) is missing or unclear, leave date as "" and add "date" to uncertain_fields.
-- Return ONLY compact valid JSON with no markdown or extra text:
+- Set "is_warranty": true and "warranty_months": 12 ONLY for electronics, appliances, or durable goods.
+- If any field (like a cut-off date) is missing/unclear, leave it empty and add the field name to uncertain_fields.
+- Return ONLY compact valid JSON with no markdown:
 {"expenses":[{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"currency":"HKD","category":"other","items":[{"name":"","quantity":1,"unit_price":0,"total_price":0}],"is_warranty":false,"warranty_months":0,"confidence":"high","uncertain_fields":[]}]}`;
 
 export async function POST(request: Request) {
@@ -38,14 +40,18 @@ export async function POST(request: Request) {
     });
     if (rateLimited) return rateLimited;
 
+    const token = request.headers.get("x-rt-token");
+    if (!verifyApiToken(token)) {
+      return NextResponse.json(
+        { success: false, error: "Invalid or expired request token. Please refresh." },
+        { status: 403 }
+      );
+    }
+
     const config = resolveVisionProvider();
     if (!config || !config.apiKey) {
       return NextResponse.json(
-        {
-          success: false,
-          error:
-            "No vision API key configured. Set DEEPSEEK_API_KEY or DASHSCOPE_API_KEY in .env.local.",
-        },
+        { success: false, error: "No vision API key configured on server." },
         { status: 500 }
       );
     }
@@ -62,12 +68,12 @@ export async function POST(request: Request) {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const timeoutId = setTimeout(() => controller.abort(), 28000);
 
     const requestBody: Record<string, unknown> = {
       model: config.model,
       temperature: 0,
-      max_tokens: 2200,
+      max_tokens: 4096,
       messages: [
         { role: "system", content: SYSTEM_PROMPT },
         {
@@ -102,10 +108,12 @@ export async function POST(request: Request) {
 
     const apiJson = await apiRes.json();
     if (!apiRes.ok) {
-      const errMsg =
-        apiJson?.error?.message || `Vision API error (HTTP ${apiRes.status})`;
       return NextResponse.json(
-        { success: false, error: errMsg },
+        {
+          success: false,
+          error:
+            apiJson?.error?.message || `Vision API error (HTTP ${apiRes.status})`,
+        },
         {
           status:
             apiRes.status >= 400 && apiRes.status < 600 ? apiRes.status : 500,
@@ -114,7 +122,22 @@ export async function POST(request: Request) {
     }
 
     const rawContent: string = apiJson?.choices?.[0]?.message?.content ?? "";
-    const rawParsed = JSON.parse(extractJsonString(rawContent));
+    let rawParsed: unknown;
+
+    try {
+      rawParsed = JSON.parse(extractJsonString(rawContent));
+    } catch (parseErr) {
+      // Self-repair call: ask model to fix truncated/malformed JSON once
+      const repaired = await repairMalformedJson(
+        config,
+        rawContent.slice(0, 3000),
+        parseErr instanceof Error ? parseErr.message : "Invalid JSON"
+      );
+      if (!repaired) {
+        throw new Error("AI output was truncated and could not be repaired.");
+      }
+      rawParsed = JSON.parse(extractJsonString(repaired));
+    }
 
     let extractedList: ReceiptExtractionResult[] = [];
     if (Array.isArray(rawParsed)) {
@@ -122,7 +145,12 @@ export async function POST(request: Request) {
         expenses: rawParsed,
       });
       if (batch.success) extractedList = batch.data.expenses;
-    } else if (rawParsed && Array.isArray(rawParsed.expenses)) {
+    } else if (
+      rawParsed &&
+      typeof rawParsed === "object" &&
+      "expenses" in rawParsed &&
+      Array.isArray((rawParsed as { expenses: unknown }).expenses)
+    ) {
       const batch = BatchReceiptExtractionSchema.safeParse(rawParsed);
       if (batch.success) extractedList = batch.data.expenses;
     } else {
@@ -142,6 +170,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       success: true,
+      promptVersion: PROMPT_VERSION,
       data: {
         expenses: extractedList.map(normalizeExtraction),
       },
@@ -156,6 +185,51 @@ export async function POST(request: Request) {
       },
       { status: 500 }
     );
+  }
+}
+
+async function repairMalformedJson(
+  config: { provider: string; apiKey: string; baseUrl: string; model: string },
+  brokenText: string,
+  errorMsg: string
+): Promise<string | null> {
+  try {
+    const body: Record<string, unknown> = {
+      model: config.model,
+      temperature: 0,
+      max_tokens: 2048,
+      messages: [
+        {
+          role: "system",
+          content:
+            "Fix the truncated or malformed JSON into valid JSON matching {\"expenses\":[...]}. Drop any incomplete trailing item. Output ONLY valid JSON.",
+        },
+        {
+          role: "user",
+          content: `Error: ${errorMsg}\nBroken JSON:\n${brokenText}`,
+        },
+      ],
+    };
+    if (config.provider === "deepseek") {
+      body.thinking = { type: "disabled" };
+      body.response_format = { type: "json_object" };
+    } else {
+      body.enable_thinking = false;
+    }
+
+    const res = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    return json?.choices?.[0]?.message?.content ?? null;
+  } catch {
+    return null;
   }
 }
 

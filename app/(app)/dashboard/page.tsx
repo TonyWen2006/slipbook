@@ -9,6 +9,9 @@ import {
   Sparkles,
   Loader2,
   SlidersHorizontal,
+  Share2,
+  CalendarPlus,
+  Bell,
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -27,10 +30,19 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { db } from "@/lib/db/dexie";
 import { convertAmount } from "@/lib/exchange-rates";
+import { computeBudgetForecast } from "@/lib/budget-forecast";
+import { detectSubscriptions } from "@/lib/subscriptions";
+import {
+  downloadIcsReminders,
+  type CalendarReminderEvent,
+} from "@/lib/ics-export";
+import { downloadMonthlyShareCard } from "@/lib/share-card";
 import {
   CATEGORY_BADGE_STYLES,
   CATEGORY_COLORS,
   formatMoney,
+  getNetSpendingContribution,
+  type Expense,
   type ExpenseCategory,
 } from "@/lib/types/expense";
 import { useI18n } from "@/lib/i18n";
@@ -48,7 +60,6 @@ export default function DashboardPage() {
   const [generatingDigest, setGeneratingDigest] = useState(false);
   const [digestError, setDigestError] = useState<string | null>(null);
 
-  // Instant 0ms Local-first reactive queries via Dexie
   const allExpenses =
     useLiveQuery(
       () =>
@@ -61,9 +72,28 @@ export default function DashboardPage() {
     ) ?? [];
 
   const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
+  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
   const reports =
     useLiveQuery(() => db.reports.orderBy("created_at").reverse().toArray(), []) ??
     [];
+
+  const toPrimary = React.useCallback(
+    (e: Expense, signed = true) => {
+      const base =
+        e.currency === primaryCurrency
+          ? e.total_amount
+          : e.base_amount !== undefined && e.base_amount > 0
+            ? e.base_amount
+            : convertAmount(e.total_amount, e.currency, primaryCurrency, rates);
+      if (!signed) return Math.abs(base);
+      const contrib = getNetSpendingContribution({
+        type: e.type,
+        total_amount: base,
+      });
+      return contrib;
+    },
+    [primaryCurrency, rates]
+  );
 
   const startDate = useMemo(() => getStartDateForPeriod(period), [period]);
 
@@ -72,80 +102,116 @@ export default function DashboardPage() {
     return allExpenses.filter((e) => e.transaction_date >= startDate);
   }, [allExpenses, startDate]);
 
-  // Convert every expense to primaryCurrency for unified dashboard totals
-  const convertedTotal = useMemo(
+  // Net spending (expense - refund; excludes transfers & income)
+  const netSpending = useMemo(
     () =>
-      expenses.reduce(
-        (sum, e) =>
-          sum + convertAmount(e.total_amount, e.currency, primaryCurrency, rates),
-        0
+      Number(
+        expenses.reduce((sum, e) => sum + toPrimary(e, true), 0).toFixed(2)
       ),
-    [expenses, primaryCurrency, rates]
+    [expenses, toPrimary]
   );
 
-  const avgAmount = expenses.length > 0 ? convertedTotal / expenses.length : 0;
+  const totalIncome = useMemo(
+    () =>
+      Number(
+        expenses
+          .filter((e) => e.type === "income")
+          .reduce((sum, e) => sum + toPrimary(e, false), 0)
+          .toFixed(2)
+      ),
+    [expenses, toPrimary]
+  );
 
-  // This month's converted spend (always used for Monthly Budgets)
-  const thisMonthStart = getStartDateForPeriod("month")!;
+  const spendTxCount = useMemo(
+    () => expenses.filter((e) => (e.type ?? "expense") === "expense").length,
+    [expenses]
+  );
+  const avgAmount = spendTxCount > 0 ? Math.max(0, netSpending) / spendTxCount : 0;
+
+  // This month & previous month for Budget Forecast + Rollover
+  const now = new Date();
+  const thisMonthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
+  const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const prevMonthStart = `${prevMonthDate.getFullYear()}-${String(prevMonthDate.getMonth() + 1).padStart(2, "0")}-01`;
+
   const thisMonthExpenses = useMemo(
     () => allExpenses.filter((e) => e.transaction_date >= thisMonthStart),
     [allExpenses, thisMonthStart]
   );
-  const thisMonthTotal = useMemo(
+  const prevMonthSpent = useMemo(
     () =>
-      thisMonthExpenses.reduce(
-        (sum, e) =>
-          sum + convertAmount(e.total_amount, e.currency, primaryCurrency, rates),
-        0
-      ),
-    [thisMonthExpenses, primaryCurrency, rates]
+      allExpenses
+        .filter(
+          (e) =>
+            e.transaction_date >= prevMonthStart &&
+            e.transaction_date < thisMonthStart
+        )
+        .reduce((s, e) => s + toPrimary(e, true), 0),
+    [allExpenses, prevMonthStart, thisMonthStart, toPrimary]
   );
+
+  const thisMonthNetSpend = useMemo(
+    () =>
+      Math.max(
+        0,
+        thisMonthExpenses.reduce((s, e) => s + toPrimary(e, true), 0)
+      ),
+    [thisMonthExpenses, toPrimary]
+  );
+
+  const totalBudgetRecord = budgets.find((b) => b.category === "total");
+  const totalForecast = useMemo(() => {
+    if (!totalBudgetRecord) return null;
+    const limit = convertAmount(
+      totalBudgetRecord.monthly_limit,
+      totalBudgetRecord.currency,
+      primaryCurrency,
+      rates
+    );
+    return computeBudgetForecast({
+      monthlyLimit: limit,
+      spentThisMonth: thisMonthNetSpend,
+      previousMonthSpent: Math.max(0, prevMonthSpent),
+      rolloverEnabled: Boolean(totalBudgetRecord.rollover),
+    });
+  }, [totalBudgetRecord, primaryCurrency, rates, thisMonthNetSpend, prevMonthSpent]);
 
   const thisMonthByCategory = useMemo(() => {
     const map = new Map<ExpenseCategory, number>();
     for (const e of thisMonthExpenses) {
-      const val = convertAmount(
-        e.total_amount,
-        e.currency,
-        primaryCurrency,
-        rates
-      );
-      map.set(e.category, (map.get(e.category) ?? 0) + val);
+      const val = toPrimary(e, true);
+      if (val !== 0) {
+        map.set(e.category, (map.get(e.category) ?? 0) + val);
+      }
     }
     return map;
-  }, [thisMonthExpenses, primaryCurrency, rates]);
+  }, [thisMonthExpenses, toPrimary]);
 
   const categoryData = useMemo(() => {
     const map = new Map<ExpenseCategory, number>();
     for (const e of expenses) {
-      const val = convertAmount(
-        e.total_amount,
-        e.currency,
-        primaryCurrency,
-        rates
-      );
-      map.set(e.category, (map.get(e.category) ?? 0) + val);
+      const val = toPrimary(e, true);
+      if (val !== 0) {
+        map.set(e.category, (map.get(e.category) ?? 0) + val);
+      }
     }
     return Array.from(map.entries())
+      .filter(([, val]) => val > 0)
       .map(([cat, value]) => ({
         key: cat,
         name: t.categories[cat],
         value: Number(value.toFixed(2)),
       }))
       .sort((a, b) => b.value - a.value);
-  }, [expenses, primaryCurrency, rates, t.categories]);
+  }, [expenses, toPrimary, t.categories]);
 
   const dailyData = useMemo(() => {
     const map = new Map<string, Record<string, number | string>>();
     for (const e of expenses) {
+      const val = toPrimary(e, true);
+      if (val <= 0) continue;
       const day = e.transaction_date;
       const entry = map.get(day) ?? { date: day.slice(5) };
-      const val = convertAmount(
-        e.total_amount,
-        e.currency,
-        primaryCurrency,
-        rates
-      );
       entry[e.category] = Number(
         ((Number(entry[e.category]) || 0) + val).toFixed(2)
       );
@@ -155,12 +221,57 @@ export default function DashboardPage() {
       .sort((a, b) => a[0].localeCompare(b[0]))
       .slice(-14)
       .map(([, row]) => row);
-  }, [expenses, primaryCurrency, rates]);
+  }, [expenses, toPrimary]);
 
   const activeCategories = useMemo(
     () => categoryData.map((c) => c.key),
     [categoryData]
   );
+
+  // In-app reminders + .ics export events
+  const upcomingReminders = useMemo<CalendarReminderEvent[]>(() => {
+    const list: CalendarReminderEvent[] = [];
+    const today = new Date();
+    const ym = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
+
+    for (const acc of accounts) {
+      if (acc.type === "credit" && acc.due_day && !acc.archived) {
+        const dueISO = `${ym}-${String(acc.due_day).padStart(2, "0")}`;
+        list.push({
+          uid: `due-${acc.id}-${ym}`,
+          title: `${acc.name} ${lang === "en" ? "Payment Due" : "信用卡还款日"}`,
+          description: `${acc.name} due day`,
+          dateISO: dueISO,
+        });
+      }
+    }
+
+    const subs = detectSubscriptions(allExpenses);
+    for (const s of subs.slice(0, 5)) {
+      list.push({
+        uid: `sub-${s.merchant_name}-${s.next_expected_date}`,
+        title: `${s.merchant_name} ${lang === "en" ? "Renewal" : "订阅扣款"} (${formatMoney(s.average_amount, s.currency)})`,
+        description: `Expected ${s.cadence} charge`,
+        dateISO: s.next_expected_date,
+      });
+    }
+
+    for (const e of allExpenses.filter((x) => x.is_warranty)) {
+      const expDate = new Date(e.transaction_date);
+      expDate.setMonth(expDate.getMonth() + (e.warranty_months || 12));
+      const daysLeft = Math.ceil((expDate.getTime() - Date.now()) / 86400000);
+      if (daysLeft > 0 && daysLeft <= 45) {
+        list.push({
+          uid: `warranty-${e.id}`,
+          title: `${e.merchant_name} ${lang === "en" ? "Warranty Expires" : "保修即将到期"}`,
+          description: `Purchased ${e.transaction_date}`,
+          dateISO: expDate.toISOString().slice(0, 10),
+        });
+      }
+    }
+
+    return list.sort((a, b) => a.dateISO.localeCompare(b.dateISO)).slice(0, 6);
+  }, [accounts, allExpenses, lang]);
 
   const latestDigest = useMemo(
     () => reports.find((r) => r.period_type === digestType) ?? null,
@@ -174,11 +285,10 @@ export default function DashboardPage() {
 
     try {
       const days = digestType === "monthly" ? 30 : 7;
-      const now = new Date();
-      const curStart = new Date(now.getTime() - (days - 1) * 86400000)
+      const curStart = new Date(Date.now() - (days - 1) * 86400000)
         .toISOString()
         .slice(0, 10);
-      const prevStart = new Date(now.getTime() - (days * 2 - 1) * 86400000)
+      const prevStart = new Date(Date.now() - (days * 2 - 1) * 86400000)
         .toISOString()
         .slice(0, 10);
 
@@ -187,84 +297,28 @@ export default function DashboardPage() {
         (e) => e.transaction_date >= prevStart && e.transaction_date < curStart
       );
 
-      const sumConv = (arr: typeof allExpenses) =>
-        Number(
-          arr
-            .reduce(
-              (s, e) =>
-                s +
-                convertAmount(
-                  e.total_amount,
-                  e.currency,
-                  primaryCurrency,
-                  rates
-                ),
-              0
-            )
-            .toFixed(2)
-        );
-
-      const curTotal = sumConv(curRows);
-      const prevTotal = sumConv(prevRows);
-      const deltaPct =
-        prevTotal > 0
-          ? Number((((curTotal - prevTotal) / prevTotal) * 100).toFixed(1))
-          : null;
-
-      const merchantCount = new Map<string, number>();
-      let largest = curRows[0] ?? null;
-      for (const e of curRows) {
-        merchantCount.set(
-          e.merchant_name,
-          (merchantCount.get(e.merchant_name) ?? 0) + 1
-        );
-        if (
-          !largest ||
-          convertAmount(e.total_amount, e.currency, primaryCurrency, rates) >
-            convertAmount(
-              largest.total_amount,
-              largest.currency,
-              primaryCurrency,
-              rates
-            )
-        ) {
-          largest = e;
-        }
-      }
-
-      const topMerchant = Array.from(merchantCount.entries()).sort(
-        (a, b) => b[1] - a[1]
-      )[0];
-
-      const summary = {
-        currency: primaryCurrency,
-        periodDays: days,
-        currentTotal: curTotal,
-        previousTotal: prevTotal,
-        deltaPercent: deltaPct,
-        transactionCount: curRows.length,
-        topCategory: categoryData[0] ?? null,
-        mostFrequentMerchant: topMerchant
-          ? { name: topMerchant[0], visits: topMerchant[1] }
-          : null,
-        largestExpense: largest
-          ? {
-              merchant: largest.merchant_name,
-              date: largest.transaction_date,
-              amount: convertAmount(
-                largest.total_amount,
-                largest.currency,
-                primaryCurrency,
-                rates
-              ),
-            }
-          : null,
-      };
+      const curTotal = Number(
+        curRows.reduce((s, e) => s + toPrimary(e, true), 0).toFixed(2)
+      );
+      const prevTotal = Number(
+        prevRows.reduce((s, e) => s + toPrimary(e, true), 0).toFixed(2)
+      );
 
       const res = await fetch("/api/ai/digest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ summary, lang, periodType: digestType }),
+        body: JSON.stringify({
+          summary: {
+            currency: primaryCurrency,
+            periodDays: days,
+            currentNetSpend: curTotal,
+            previousNetSpend: prevTotal,
+            transactionCount: curRows.length,
+            topCategory: categoryData[0] ?? null,
+          },
+          lang,
+          periodType: digestType,
+        }),
       });
       const json = await res.json();
       if (!res.ok || !json.success) {
@@ -274,15 +328,8 @@ export default function DashboardPage() {
       await db.reports.put({
         id: `${digestType}-${new Date().toISOString().slice(0, 10)}`,
         period_type: digestType,
-        period_label:
-          digestType === "monthly"
-            ? lang === "en"
-              ? "Last 30 Days"
-              : "近 30 天"
-            : lang === "en"
-              ? "Last 7 Days"
-              : "近 7 天",
-        summary_json: JSON.stringify(summary),
+        period_label: digestType === "monthly" ? "30d" : "7d",
+        summary_json: "{}",
         insight_text: json.insight,
         created_at: new Date().toISOString(),
       });
@@ -293,6 +340,23 @@ export default function DashboardPage() {
     }
   };
 
+  const handleShareCard = () => {
+    const total = Math.max(0.01, netSpending);
+    void downloadMonthlyShareCard({
+      monthLabel: thisMonthStart.slice(0, 7),
+      currency: primaryCurrency,
+      totalSpent: Math.max(0, netSpending),
+      receiptCount: spendTxCount,
+      topCategories: categoryData.map((c) => ({
+        key: c.key,
+        label: c.name,
+        amount: c.value,
+        pct: Math.round((c.value / total) * 100),
+      })),
+      insightText: latestDigest?.insight_text,
+    });
+  };
+
   const periods: { id: Period; label: string }[] = [
     { id: "month", label: t.dashboard.periodMonth },
     { id: "30d", label: t.dashboard.period30d },
@@ -301,7 +365,6 @@ export default function DashboardPage() {
 
   return (
     <div className="space-y-6">
-      {/* Header + Period Switcher */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">
@@ -309,36 +372,49 @@ export default function DashboardPage() {
           </h1>
           <p className="text-xs text-muted-foreground">
             {lang === "en"
-              ? `Unified in ${primaryCurrency} · Local-first instant`
-              : `已按实时汇率折算为 ${primaryCurrency} · 本地秒开`}
+              ? `Net spending in ${primaryCurrency} (refunds deducted, transfers excluded)`
+              : `净支出统计（${primaryCurrency} · 已扣减退款并排除转账）`}
           </p>
         </div>
 
-        <div className="inline-flex rounded-lg border border-border p-0.5 bg-secondary/50 self-start">
-          {periods.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => setPeriod(p.id)}
-              className={cn(
-                "rounded-md px-3 py-1 text-xs font-medium transition-colors",
-                period === p.id
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
+        <div className="flex items-center gap-2 self-start">
+          {expenses.length > 0 && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleShareCard}
+              className="h-8 gap-1.5 text-xs"
             >
-              {p.label}
-            </button>
-          ))}
+              <Share2 className="h-3.5 w-3.5" />
+              {lang === "en" ? "Share Card" : "月报图卡"}
+            </Button>
+          )}
+          <div className="inline-flex rounded-lg border border-border p-0.5 bg-secondary/50">
+            {periods.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setPeriod(p.id)}
+                className={cn(
+                  "rounded-md px-3 py-1 text-xs font-medium transition-colors",
+                  period === p.id
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      {/* V2 Budget Progress Bars */}
-      {budgets.length > 0 && (
-        <Card className="border-border shadow-none py-4 gap-3">
+      {/* Predictive Budget Forecast + Safe Daily Spend */}
+      {totalForecast && (
+        <Card className="border-border shadow-none py-4 gap-2">
           <CardHeader className="flex flex-row items-center justify-between pb-0">
             <CardTitle className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-              {lang === "en" ? "Monthly Budgets" : "本月预算进度"}
+              {lang === "en" ? "Budget Forecast & Safe Daily Spend" : "预算预测 · 今天还能花多少"}
             </CardTitle>
             <Link
               href="/settings"
@@ -349,17 +425,61 @@ export default function DashboardPage() {
             </Link>
           </CardHeader>
           <CardContent className="space-y-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <p className="text-xs text-muted-foreground">
+                  {lang === "en" ? "Safe to spend today" : "今天建议额度"}
+                </p>
+                <p className="font-mono text-2xl font-bold text-emerald-600">
+                  {formatMoney(totalForecast.safeDailySpendToday, primaryCurrency)}
+                </p>
+              </div>
+              <div className="text-right text-xs">
+                <p className="text-muted-foreground">
+                  {lang === "en" ? "Projected month-end: " : "按当前速度月底约："}
+                  <span
+                    className={cn(
+                      "font-mono font-semibold",
+                      totalForecast.riskLevel === "high"
+                        ? "text-red-600"
+                        : totalForecast.riskLevel === "medium"
+                          ? "text-amber-600"
+                          : "text-foreground"
+                    )}
+                  >
+                    {formatMoney(totalForecast.projectedMonthEnd, primaryCurrency)}
+                  </span>
+                </p>
+                {totalForecast.overBy > 0 && (
+                  <p className="text-red-600 font-medium">
+                    {lang === "en"
+                      ? `May exceed budget by ${formatMoney(totalForecast.overBy, primaryCurrency)}`
+                      : `预计超预算 ${formatMoney(totalForecast.overBy, primaryCurrency)}`}
+                  </p>
+                )}
+                {totalForecast.rolloverCarry > 0 && (
+                  <p className="text-emerald-600">
+                    +{formatMoney(totalForecast.rolloverCarry, primaryCurrency)}{" "}
+                    {lang === "en" ? "rolled over" : "上月结转"}
+                  </p>
+                )}
+              </div>
+            </div>
+
             {budgets.map((b) => {
               const spent =
                 b.category === "total"
-                  ? thisMonthTotal
-                  : thisMonthByCategory.get(b.category) ?? 0;
-              const limit = convertAmount(
-                b.monthly_limit,
-                b.currency,
-                primaryCurrency,
-                rates
-              );
+                  ? thisMonthNetSpend
+                  : Math.max(0, thisMonthByCategory.get(b.category) ?? 0);
+              const limit =
+                b.category === "total"
+                  ? totalForecast.effectiveBudget
+                  : convertAmount(
+                      b.monthly_limit,
+                      b.currency,
+                      primaryCurrency,
+                      rates
+                    );
               const pct = limit > 0 ? Math.min(100, (spent / limit) * 100) : 0;
               const over = spent > limit;
               const warn = !over && pct >= 80;
@@ -405,7 +525,41 @@ export default function DashboardPage() {
         </Card>
       )}
 
-      {/* V3 AI Digest Card */}
+      {/* In-App Reminders + .ics Calendar Export */}
+      {upcomingReminders.length > 0 && (
+        <Card className="border-border shadow-none py-3.5 gap-2">
+          <CardHeader className="flex flex-row items-center justify-between pb-0">
+            <CardTitle className="text-xs font-semibold flex items-center gap-1.5 text-muted-foreground uppercase tracking-wider">
+              <Bell className="h-3.5 w-3.5 text-amber-500" />
+              {lang === "en" ? "Upcoming Reminders" : "近期提醒（还款 / 订阅 / 保修）"}
+            </CardTitle>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => downloadIcsReminders(upcomingReminders)}
+              className="h-7 gap-1 text-xs"
+            >
+              <CalendarPlus className="h-3.5 w-3.5" />
+              {lang === "en" ? "Export .ics" : "导入手机日历 (.ics)"}
+            </Button>
+          </CardHeader>
+          <CardContent className="flex flex-wrap gap-2 pt-1">
+            {upcomingReminders.map((r) => (
+              <span
+                key={r.uid}
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/40 px-2.5 py-1 text-xs"
+              >
+                <span className="font-mono text-muted-foreground">
+                  {r.dateISO.slice(5)}
+                </span>
+                <span className="font-medium">{r.title}</span>
+              </span>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* AI Digest */}
       {allExpenses.length > 0 && (
         <Card className="border-border shadow-none py-4 gap-2 bg-secondary/20">
           <CardHeader className="flex flex-row items-center justify-between gap-2 pb-0">
@@ -453,7 +607,7 @@ export default function DashboardPage() {
               {latestDigest
                 ? lang === "en"
                   ? "Refresh"
-                  : "刷新洞察"
+                  : "刷新"
                 : lang === "en"
                   ? "Generate"
                   : "生成洞察"}
@@ -467,8 +621,8 @@ export default function DashboardPage() {
             ) : (
               <p className="text-muted-foreground">
                 {lang === "en"
-                  ? "Click Generate to get a concise 2–3 sentence AI summary of your spending trends."
-                  : "点击「生成洞察」，AI 将基于你的本地精确账单自动提炼环比变化、高频商家与异常支出提醒。"}
+                  ? "Click Generate for a concise AI summary of your spending trends."
+                  : "点击「生成洞察」，AI 将基于本地精确账单提炼环比与异常支出提醒。"}
               </p>
             )}
           </CardContent>
@@ -478,23 +632,27 @@ export default function DashboardPage() {
       {expenses.length === 0 ? (
         <Card className="border-border shadow-none">
           <CardContent className="flex flex-col items-center justify-center gap-3 py-16 text-center">
-            <h2 className="text-base font-semibold">
-              {t.dashboard.emptyTitle}
-            </h2>
+            <h2 className="text-base font-semibold">{t.dashboard.emptyTitle}</h2>
             <p className="max-w-xs text-xs text-muted-foreground">
               {t.dashboard.emptyDesc}
             </p>
-            <Button asChild className="mt-2 gap-1.5">
-              <Link href="/scan">
-                <ScanLine className="h-4 w-4" />
-                {t.dashboard.scanNow}
-              </Link>
-            </Button>
+            <div className="flex flex-wrap justify-center gap-2 mt-2">
+              <Button asChild className="gap-1.5">
+                <Link href="/scan">
+                  <ScanLine className="h-4 w-4" />
+                  {t.dashboard.scanNow}
+                </Link>
+              </Button>
+              <Button variant="outline" asChild>
+                <Link href="/reconcile">
+                  {lang === "en" ? "Import Alipay/WeChat CSV" : "导入支付宝/微信账单"}
+                </Link>
+              </Button>
+            </div>
           </CardContent>
         </Card>
       ) : (
         <>
-          {/* KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <Card className="border-border shadow-none py-4 gap-1 border-t-2 border-t-orange-500">
               <CardHeader className="pb-1">
@@ -504,8 +662,14 @@ export default function DashboardPage() {
               </CardHeader>
               <CardContent>
                 <p className="text-2xl font-bold font-mono tracking-tight">
-                  {formatMoney(convertedTotal, primaryCurrency)}
+                  {formatMoney(Math.max(0, netSpending), primaryCurrency)}
                 </p>
+                {totalIncome > 0 && (
+                  <p className="text-xs text-emerald-600 font-mono mt-0.5">
+                    +{formatMoney(totalIncome, primaryCurrency)}{" "}
+                    {lang === "en" ? "income" : "收入"}
+                  </p>
+                )}
               </CardContent>
             </Card>
 
@@ -536,9 +700,7 @@ export default function DashboardPage() {
             </Card>
           </div>
 
-          {/* Colorful Charts */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* Category Donut Chart */}
             <Card className="border-border shadow-none">
               <CardHeader className="pb-2">
                 <CardTitle className="text-sm font-semibold">
@@ -571,11 +733,6 @@ export default function DashboardPage() {
                         formatter={(val) =>
                           formatMoney(Number(val), primaryCurrency)
                         }
-                        contentStyle={{
-                          borderRadius: 8,
-                          border: "1px solid #e4e4e7",
-                          fontSize: 12,
-                        }}
                       />
                     </PieChart>
                   </ResponsiveContainer>
@@ -584,8 +741,8 @@ export default function DashboardPage() {
                 <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
                   {categoryData.map((entry) => {
                     const pct =
-                      convertedTotal > 0
-                        ? ((entry.value / convertedTotal) * 100).toFixed(0)
+                      netSpending > 0
+                        ? ((entry.value / netSpending) * 100).toFixed(0)
                         : "0";
                     return (
                       <div
@@ -611,7 +768,6 @@ export default function DashboardPage() {
               </CardContent>
             </Card>
 
-            {/* Daily Stacked Bar Chart */}
             <Card className="border-border shadow-none">
               <CardHeader className="pb-2">
                 <CardTitle className="text-sm font-semibold">
@@ -646,11 +802,6 @@ export default function DashboardPage() {
                           formatMoney(Number(val), primaryCurrency),
                           t.categories[name as ExpenseCategory] ?? String(name),
                         ]}
-                        contentStyle={{
-                          borderRadius: 8,
-                          border: "1px solid #e4e4e7",
-                          fontSize: 12,
-                        }}
                       />
                       {activeCategories.map((cat, idx) => (
                         <Bar
@@ -673,7 +824,6 @@ export default function DashboardPage() {
             </Card>
           </div>
 
-          {/* Recent Expenses */}
           <Card className="border-border shadow-none">
             <CardHeader className="flex flex-row items-center justify-between pb-2">
               <CardTitle className="text-sm font-semibold">
@@ -713,7 +863,15 @@ export default function DashboardPage() {
                       {e.transaction_date}
                     </p>
                   </div>
-                  <span className="font-mono text-sm font-semibold shrink-0">
+                  <span
+                    className={cn(
+                      "font-mono text-sm font-semibold shrink-0",
+                      e.type === "income" || e.type === "refund"
+                        ? "text-emerald-600"
+                        : ""
+                    )}
+                  >
+                    {e.type === "income" || e.type === "refund" ? "+" : ""}
                     {formatMoney(e.total_amount, e.currency)}
                   </span>
                 </Link>
@@ -730,13 +888,8 @@ function getStartDateForPeriod(period: Period): string | undefined {
   if (period === "all") return undefined;
   const now = new Date();
   if (period === "month") {
-    const y = now.getFullYear();
-    const m = String(now.getMonth() + 1).padStart(2, "0");
-    return `${y}-${m}-01`;
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
   }
-  const past = new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000);
-  const y = past.getFullYear();
-  const m = String(past.getMonth() + 1).padStart(2, "0");
-  const d = String(past.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  const past = new Date(now.getTime() - 29 * 86400000);
+  return past.toISOString().slice(0, 10);
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import { db, getLocalImageBlob } from "@/lib/db/dexie";
+import { fetchAiEndpoint } from "@/lib/api-client";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import type { Expense, ReceiptExtractionResult } from "@/lib/types/expense";
 import { getTodayISO } from "@/lib/types/expense";
@@ -40,10 +41,8 @@ export async function processOfflineExtractions(): Promise<number> {
 
     try {
       const dataUrl = await blobToDataUrl(blob);
-      const res = await fetch("/api/receipts/extract", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageBase64: dataUrl }),
+      const res = await fetchAiEndpoint("/api/receipts/extract", {
+        imageBase64: dataUrl,
       });
       const json = await res.json();
       if (!res.ok || !json.success) continue;

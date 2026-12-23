@@ -13,6 +13,10 @@ export const EXPENSE_CATEGORIES = [
 
 export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
 
+export type TransactionType = "expense" | "income" | "transfer" | "refund";
+
+export type AccountType = "cash" | "bank" | "credit" | "ewallet";
+
 export const CURRENCIES = ["HKD", "CNY", "USD", "JPY", "EUR", "GBP"] as const;
 export type Currency = (typeof CURRENCIES)[number];
 
@@ -54,6 +58,31 @@ export const CATEGORY_BADGE_STYLES: Record<ExpenseCategory, string> = {
     "bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800/60 dark:text-slate-300 dark:border-slate-700",
 };
 
+export interface Account {
+  id: string;
+  ledger_id: string;
+  name: string;
+  type: AccountType;
+  currency: Currency;
+  opening_balance: number;
+  statement_day?: number;
+  due_day?: number;
+  archived: boolean;
+  created_at: string;
+}
+
+export interface CategoryRecord {
+  id: string;
+  ledger_id: string;
+  parent_id: string | null; // null = top-level category (matches ExpenseCategory key)
+  key: ExpenseCategory; // parent ExpenseCategory for color & legacy compatibility
+  name: string;
+  name_en: string;
+  kind: "expense" | "income";
+  color: string;
+  is_builtin: boolean;
+}
+
 export const ExpenseItemSchema = z.object({
   name: z.string().trim().min(1),
   quantity: z.coerce.number().finite().positive().default(1),
@@ -67,24 +96,37 @@ export type SyncStatus = "local_only" | "pending" | "synced" | "pending_extract"
 
 export interface Expense {
   id: string;
-  user_id: string; // "local" when guest/local-only, or Supabase auth.uid()
+  ledger_id?: string;
+  user_id: string;
+  type?: TransactionType; // defaults to "expense"
+  account_id?: string;
+  to_account_id?: string | null; // for type === "transfer"
+  parent_id?: string | null; // for type === "refund"
   merchant_name: string;
   transaction_date: string; // YYYY-MM-DD
-  total_amount: number;
+  total_amount: number; // positive; refunds are subtracted in net spend
   currency: Currency;
+  fx_rate?: number; // locked FX rate to primary currency at entry time
+  base_amount?: number; // locked converted amount in primary currency
   category: ExpenseCategory;
+  category_id?: string;
+  subcategory_id?: string | null;
   items: ExpenseItem[];
   notes: string;
   tags: string[];
   receipt_image_path: string | null;
   local_image_id?: string | null;
   image_hash?: string | null;
+  perceptual_hash?: string | null;
+  match_status?: "unmatched" | "matched" | "ignored";
+  import_batch_id?: string | null;
   is_warranty?: boolean;
   warranty_months?: number;
   is_recurring?: boolean;
   status: "draft" | "confirmed";
   sync_status: SyncStatus;
   is_deleted?: boolean;
+  version?: number;
   created_at: string;
   updated_at: string;
 }
@@ -94,20 +136,67 @@ export type ExpenseInput = Omit<
   "id" | "user_id" | "created_at" | "updated_at" | "sync_status" | "is_deleted"
 >;
 
+export interface StatementTxn {
+  id: string;
+  ledger_id: string;
+  account_id: string;
+  txn_time: string; // YYYY-MM-DD or ISO
+  merchant: string;
+  amount: number;
+  currency: Currency;
+  direction: "out" | "in";
+  source: "alipay" | "wechat" | "bank_csv" | "manual";
+  external_id: string;
+  matched_expense_id?: string | null;
+  match_score?: number;
+  match_status: "unmatched" | "matched" | "pending" | "ignored";
+  import_batch_id: string;
+  raw_note?: string;
+  created_at: string;
+}
+
+export interface RuleRecord {
+  id: string;
+  name: string;
+  priority: number;
+  enabled: boolean;
+  when: {
+    merchantContains?: string;
+    amountMin?: number;
+    amountMax?: number;
+    accountId?: string;
+  };
+  then: {
+    category?: ExpenseCategory;
+    subcategoryId?: string;
+    addTags?: string[];
+    accountId?: string;
+  };
+  created_at: string;
+}
+
 export interface BudgetRecord {
   id: string; // "total" or ExpenseCategory
   category: "total" | ExpenseCategory;
   monthly_limit: number;
   currency: Currency;
+  rollover?: boolean;
   updated_at: string;
 }
 
 export interface DigestReport {
-  id: string; // e.g. "weekly-2026-W51" or "monthly-2026-12"
+  id: string;
   period_type: "weekly" | "monthly";
   period_label: string;
   summary_json: string;
   insight_text: string;
+  created_at: string;
+}
+
+export interface ExtractionCacheEntry {
+  key: string; // sha256:promptVersion
+  prompt_version: string;
+  result_json: string;
   created_at: string;
 }
 
@@ -146,9 +235,13 @@ export function getCurrencySymbol(currency: string): string {
   return `${currency} `;
 }
 
-export function formatMoney(amount: number, currency: string = "HKD"): string {
+export function formatMoney(
+  amount: number,
+  currency: string = "HKD",
+  locale: string = "zh-HK"
+): string {
   const num = Number.isFinite(amount) ? amount : 0;
-  return `${getCurrencySymbol(currency)}${num.toLocaleString("en-US", {
+  return `${getCurrencySymbol(currency)}${num.toLocaleString(locale, {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
@@ -160,4 +253,19 @@ export function getTodayISO(): string {
   const m = String(now.getMonth() + 1).padStart(2, "0");
   const d = String(now.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
+}
+
+/**
+ * Signed contribution to net spending:
+ * - expense: +amount
+ * - refund:  -amount
+ * - income / transfer: 0 (excluded from spending)
+ */
+export function getNetSpendingContribution(
+  e: Pick<Expense, "type" | "total_amount">
+): number {
+  const t = e.type ?? "expense";
+  if (t === "expense") return Math.abs(e.total_amount);
+  if (t === "refund") return -Math.abs(e.total_amount);
+  return 0;
 }

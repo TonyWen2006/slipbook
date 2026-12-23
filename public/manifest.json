@@ -1,7 +1,7 @@
 {
   "name": "Receipt Tracker",
   "short_name": "Receipts",
-  "description": "Minimalist AI receipt scanner & expense tracker",
+  "description": "Local-first AI receipt ledger, bill reconciliation & expense copilot",
   "start_url": "/dashboard",
   "scope": "/",
   "display": "standalone",
@@ -20,6 +20,26 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Scan Receipt",
+      "short_name": "Scan",
+      "url": "/scan",
+      "icons": [{ "src": "/icon-192x192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Reconcile Bills",
+      "short_name": "Reconcile",
+      "url": "/reconcile",
+      "icons": [{ "src": "/icon-192x192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "AI Assistant",
+      "short_name": "AI Chat",
+      "url": "/assistant",
+      "icons": [{ "src": "/icon-192x192.png", "sizes": "192x192" }]
     }
   ],
   "share_target": {

@@ -7,7 +7,7 @@ import React, {
   useEffect,
   useState,
 } from "react";
-import { requestPersistentStorage } from "@/lib/db/dexie";
+import { ensureSeedData, requestPersistentStorage } from "@/lib/db/dexie";
 import {
   getLastSyncedAt,
   processOfflineExtractions,
@@ -122,6 +122,7 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
       setCloudSyncState(true);
     }
 
+    void ensureSeedData();
     requestPersistentStorage().then(setStoragePersisted);
     refreshExchangeRates(false).then((fx) => {
       setRates(fx.rates);

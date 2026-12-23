@@ -13,6 +13,7 @@ import {
   Sparkles,
   AlertTriangle,
   WifiOff,
+  Zap,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -29,8 +30,10 @@ import {
   compressReceiptImage,
   type CompressedImage,
 } from "@/lib/image-compression";
+import { fetchAiEndpoint } from "@/lib/api-client";
 import { consumeSharedReceiptImage } from "@/lib/share-cache";
 import {
+  db,
   localCreateBatchExpenses,
   localCreateExpense,
 } from "@/lib/db/dexie";
@@ -39,6 +42,9 @@ import {
   findDuplicateByFields,
   findDuplicateByImageHash,
 } from "@/lib/duplicate-detection";
+import { computePerceptualDHash } from "@/lib/perceptual-hash";
+import { applyRules } from "@/lib/rules-engine";
+import { convertAmount } from "@/lib/exchange-rates";
 import {
   formatMoney,
   getTodayISO,
@@ -48,11 +54,18 @@ import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
 type ScanStage = "idle" | "processing" | "review" | "saved";
+const CLIENT_PROMPT_VERSION = "v2.1";
 
 function ScanPageContent() {
   const { t, lang } = useI18n();
-  const { isOnline, userId, cloudSyncEnabled, primaryCurrency, triggerSync } =
-    useLocalApp();
+  const {
+    isOnline,
+    userId,
+    cloudSyncEnabled,
+    primaryCurrency,
+    rates,
+    triggerSync,
+  } = useLocalApp();
   const searchParams = useSearchParams();
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
@@ -62,8 +75,10 @@ function ScanPageContent() {
   const [stage, setStage] = useState<ScanStage>("idle");
   const [statusText, setStatusText] = useState("");
   const [sharedNotice, setSharedNotice] = useState(false);
+  const [cacheHit, setCacheHit] = useState(false);
   const [compressed, setCompressed] = useState<CompressedImage | null>(null);
   const [imageHash, setImageHash] = useState<string | null>(null);
+  const [perceptualHash, setPerceptualHash] = useState<string | null>(null);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
   const [formKey, setFormKey] = useState(0);
 
@@ -80,16 +95,132 @@ function ScanPageContent() {
   const [saving, setSaving] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
 
+  const populateExtractedList = useCallback(
+    async (list: ReceiptExtractionResult[]) => {
+      const rules = await db.rules.toArray();
+
+      if (list.length > 1) {
+        setBatchRows(
+          list.map((item) => {
+            const ruled = applyRules(
+              {
+                merchant_name: item.merchant_name,
+                total_amount: item.total_amount,
+                category: item.category,
+                tags: [],
+              },
+              rules
+            );
+            return {
+              _key: crypto.randomUUID(),
+              selected: true,
+              merchant_name: item.merchant_name,
+              transaction_date: item.date || getTodayISO(),
+              total_amount: item.total_amount,
+              currency: item.currency,
+              category: ruled.category,
+              subcategory_id: ruled.subcategory_id,
+              account_id: ruled.account_id || "acc-octopus",
+              items: item.items,
+              notes: "",
+              tags: ruled.tags,
+              is_warranty: Boolean(item.is_warranty),
+              warranty_months: item.warranty_months || 0,
+              uncertainFields: item.uncertain_fields ?? [],
+            };
+          })
+        );
+        setFormKey((k) => k + 1);
+        setStage("review");
+      } else {
+        const single = list[0];
+        setBatchRows(null);
+
+        if (single) {
+          const dup = await findDuplicateByFields({
+            merchant_name: single.merchant_name,
+            transaction_date: single.date || getTodayISO(),
+            total_amount: single.total_amount,
+          });
+          if (dup.isDuplicate && dup.matchedExpense) {
+            setDuplicateWarning(
+              lang === "en"
+                ? `Possible duplicate: ${dup.matchedExpense.merchant_name} (${dup.matchedExpense.transaction_date}, ${formatMoney(dup.matchedExpense.total_amount, dup.matchedExpense.currency)}) already exists.`
+                : `检测到疑似重复账单：本地已有 ${dup.matchedExpense.merchant_name}（${dup.matchedExpense.transaction_date}，${formatMoney(dup.matchedExpense.total_amount, dup.matchedExpense.currency)}）。`
+            );
+          }
+
+          const ruled = applyRules(
+            {
+              merchant_name: single.merchant_name,
+              total_amount: single.total_amount,
+              category: single.category,
+              tags: [],
+            },
+            rules
+          );
+
+          setInitialValues({
+            type: "expense",
+            account_id: ruled.account_id || "acc-octopus",
+            merchant_name: single.merchant_name,
+            transaction_date: single.date || getTodayISO(),
+            total_amount: single.total_amount,
+            currency: single.currency || primaryCurrency,
+            category: ruled.category,
+            subcategory_id: ruled.subcategory_id,
+            items: single.items,
+            notes: "",
+            tags: ruled.tags,
+            is_warranty: Boolean(single.is_warranty),
+            warranty_months: single.warranty_months || 0,
+          });
+          setUncertainFields(single.uncertain_fields ?? []);
+        }
+
+        setFormKey((k) => k + 1);
+        setStage("review");
+      }
+    },
+    [lang, primaryCurrency]
+  );
+
   const runExtraction = useCallback(
-    async (img: CompressedImage, hash: string | null) => {
+    async (
+      img: CompressedImage,
+      hash: string | null,
+      dHash: string | null,
+      bypassCache = false
+    ) => {
       setStage("processing");
       setStatusText(t.scan.extracting);
       setExtractError(null);
+      setCacheHit(false);
 
-      // V2 Offline capture: save locally and auto-extract when online
+      // 1. Check local extraction_cache first (0ms & zero AI cost!)
+      const cacheKey = hash ? `${hash}:${CLIENT_PROMPT_VERSION}` : null;
+      if (cacheKey && !bypassCache) {
+        const cached = await db.extraction_cache.get(cacheKey);
+        if (cached) {
+          try {
+            const list = JSON.parse(cached.result_json) as ReceiptExtractionResult[];
+            if (Array.isArray(list) && list.length > 0) {
+              setCacheHit(true);
+              await populateExtractedList(list);
+              return;
+            }
+          } catch {
+            // ignore corrupted cache
+          }
+        }
+      }
+
+      // 2. Offline capture fallback
       if (!navigator.onLine) {
         await localCreateExpense(
           {
+            type: "expense",
+            account_id: "acc-octopus",
             merchant_name:
               lang === "en" ? "Pending AI Scan (Offline)" : "离线待识别小票",
             transaction_date: getTodayISO(),
@@ -106,7 +237,9 @@ function ScanPageContent() {
           },
           {
             imageBlob: img.blob,
+            thumbnailBlob: img.thumbnailBlob,
             imageHash: hash,
+            perceptualHash: dHash,
             userId,
             cloudSyncEnabled,
             pendingExtract: true,
@@ -118,14 +251,11 @@ function ScanPageContent() {
         return;
       }
 
+      // 3. Call HMAC-authenticated /api/receipts/extract
       try {
-        const res = await fetch("/api/receipts/extract", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            imageBase64: img.dataUrl,
-            locale: lang,
-          }),
+        const res = await fetchAiEndpoint("/api/receipts/extract", {
+          imageBase64: img.dataUrl,
+          locale: lang,
         });
 
         const json = await res.json();
@@ -141,68 +271,24 @@ function ScanPageContent() {
             ? [json.data]
             : [];
 
-        if (list.length > 1) {
-          setBatchRows(
-            list.map((item) => ({
-              _key: crypto.randomUUID(),
-              selected: true,
-              merchant_name: item.merchant_name,
-              transaction_date: item.date || getTodayISO(),
-              total_amount: item.total_amount,
-              currency: item.currency,
-              category: item.category,
-              items: item.items,
-              notes: "",
-              tags: [],
-              is_warranty: Boolean(item.is_warranty),
-              warranty_months: item.warranty_months || 0,
-              uncertainFields: item.uncertain_fields ?? [],
-            }))
-          );
-          setFormKey((k) => k + 1);
-          setStage("review");
-        } else {
-          const single = list[0];
-          setBatchRows(null);
-
-          // Check field-level duplicate (merchant + date + amount)
-          if (single) {
-            const dup = await findDuplicateByFields({
-              merchant_name: single.merchant_name,
-              transaction_date: single.date || getTodayISO(),
-              total_amount: single.total_amount,
-            });
-            if (dup.isDuplicate && dup.matchedExpense) {
-              setDuplicateWarning(
-                lang === "en"
-                  ? `Possible duplicate: ${dup.matchedExpense.merchant_name} (${dup.matchedExpense.transaction_date}, ${formatMoney(dup.matchedExpense.total_amount, dup.matchedExpense.currency)}) already exists locally.`
-                  : `检测到疑似重复账单：本地已有 ${dup.matchedExpense.merchant_name}（${dup.matchedExpense.transaction_date}，${formatMoney(dup.matchedExpense.total_amount, dup.matchedExpense.currency)}）。`
-              );
-            }
-          }
-
-          setInitialValues({
-            merchant_name: single?.merchant_name ?? "",
-            transaction_date: single?.date || getTodayISO(),
-            total_amount: single?.total_amount ?? 0,
-            currency: single?.currency ?? primaryCurrency,
-            category: single?.category ?? "other",
-            items: single?.items ?? [],
-            notes: "",
-            tags: [],
-            is_warranty: Boolean(single?.is_warranty),
-            warranty_months: single?.warranty_months || 0,
+        if (cacheKey && list.length > 0) {
+          await db.extraction_cache.put({
+            key: cacheKey,
+            prompt_version: json.promptVersion || CLIENT_PROMPT_VERSION,
+            result_json: JSON.stringify(list),
+            created_at: new Date().toISOString(),
           });
-          setUncertainFields(single?.uncertain_fields ?? []);
-          setFormKey((k) => k + 1);
-          setStage("review");
         }
+
+        await populateExtractedList(list);
       } catch (err) {
         setBatchRows(null);
         setExtractError(
           err instanceof Error ? err.message : t.scan.extractFailed
         );
         setInitialValues({
+          type: "expense",
+          account_id: "acc-octopus",
           merchant_name: "",
           transaction_date: getTodayISO(),
           total_amount: 0,
@@ -220,6 +306,7 @@ function ScanPageContent() {
     [
       cloudSyncEnabled,
       lang,
+      populateExtractedList,
       primaryCurrency,
       t.scan.extractFailed,
       t.scan.extracting,
@@ -239,24 +326,32 @@ function ScanPageContent() {
       try {
         const result = await compressReceiptImage(file, {
           maxWidth: 1024,
-          maxHeight: 1920,
-          quality: 0.78,
+          maxHeight: 1600,
+          quality: 0.76,
         });
         setCompressed(result);
 
-        // V2 SHA-256 exact image duplicate check
-        const hash = await computeBlobSha256(result.blob);
+        const [hash, dHash] = await Promise.all([
+          computeBlobSha256(result.blob),
+          computePerceptualDHash(result.blob),
+        ]);
         setImageHash(hash);
-        const hashDup = await findDuplicateByImageHash(hash);
-        if (hashDup.isDuplicate && hashDup.matchedExpense) {
+        setPerceptualHash(dHash);
+
+        const dup = await findDuplicateByImageHash(hash, dHash);
+        if (dup.isDuplicate && dup.matchedExpense) {
           setDuplicateWarning(
-            lang === "en"
-              ? `Exact same receipt image was already recorded (${hashDup.matchedExpense.merchant_name}, ${hashDup.matchedExpense.transaction_date}).`
-              : `这张完全相同的图片已录入过（${hashDup.matchedExpense.merchant_name}，${hashDup.matchedExpense.transaction_date}），请注意防重！`
+            dup.reason === "perceptual_hash"
+              ? lang === "en"
+                ? `Visually identical receipt detected (dHash): ${dup.matchedExpense.merchant_name} (${dup.matchedExpense.transaction_date}).`
+                : `检测到疑似重拍同一张小票（感知哈希匹配）：${dup.matchedExpense.merchant_name}（${dup.matchedExpense.transaction_date}）。`
+              : lang === "en"
+                ? `Exact same receipt image was already recorded (${dup.matchedExpense.merchant_name}, ${dup.matchedExpense.transaction_date}).`
+                : `这张完全相同的图片已录入过（${dup.matchedExpense.merchant_name}，${dup.matchedExpense.transaction_date}），请注意防重！`
           );
         }
 
-        await runExtraction(result, hash);
+        await runExtraction(result, hash, dHash, false);
       } catch (err) {
         setExtractError(
           err instanceof Error ? err.message : t.scan.extractFailed
@@ -272,7 +367,6 @@ function ScanPageContent() {
       return;
     }
     shareConsumedRef.current = true;
-
     consumeSharedReceiptImage().then((file) => {
       if (file) {
         setSharedNotice(true);
@@ -297,12 +391,15 @@ function ScanPageContent() {
   const handleManualEntry = () => {
     setCompressed(null);
     setImageHash(null);
+    setPerceptualHash(null);
     setDuplicateWarning(null);
     setBatchRows(null);
     setExtractError(null);
     setSaveError(null);
     setUncertainFields([]);
     setInitialValues({
+      type: "expense",
+      account_id: "acc-octopus",
       merchant_name: "",
       transaction_date: getTodayISO(),
       total_amount: 0,
@@ -321,21 +418,34 @@ function ScanPageContent() {
     setSaveError(null);
 
     try {
+      const baseAmt = convertAmount(
+        values.total_amount,
+        values.currency,
+        primaryCurrency,
+        rates
+      );
+      const fxRate =
+        values.total_amount > 0
+          ? Number((baseAmt / values.total_amount).toFixed(6))
+          : 1;
+
       await localCreateExpense(
         {
           ...values,
+          fx_rate: fxRate,
+          base_amount: baseAmt,
           status: "confirmed",
         },
         {
           imageBlob: compressed?.blob ?? null,
+          thumbnailBlob: compressed?.thumbnailBlob ?? null,
           imageHash,
+          perceptualHash,
           userId,
           cloudSyncEnabled,
         }
       );
-      if (cloudSyncEnabled && isOnline) {
-        void triggerSync();
-      }
+      if (cloudSyncEnabled && isOnline) void triggerSync();
       setSavedCount(1);
       setStage("saved");
     } catch (err) {
@@ -353,17 +463,35 @@ function ScanPageContent() {
 
     try {
       const created = await localCreateBatchExpenses(
-        rows.map((r) => ({ ...r, status: "confirmed" as const })),
+        rows.map((r) => {
+          const baseAmt = convertAmount(
+            r.total_amount,
+            r.currency,
+            primaryCurrency,
+            rates
+          );
+          return {
+            ...r,
+            type: r.type || "expense",
+            account_id: r.account_id || "acc-octopus",
+            fx_rate:
+              r.total_amount > 0
+                ? Number((baseAmt / r.total_amount).toFixed(6))
+                : 1,
+            base_amount: baseAmt,
+            status: "confirmed" as const,
+          };
+        }),
         {
           imageBlob: compressed?.blob ?? null,
+          thumbnailBlob: compressed?.thumbnailBlob ?? null,
           imageHash,
+          perceptualHash,
           userId,
           cloudSyncEnabled,
         }
       );
-      if (cloudSyncEnabled && isOnline) {
-        void triggerSync();
-      }
+      if (cloudSyncEnabled && isOnline) void triggerSync();
       setSavedCount(created.length);
       setStage("saved");
     } catch (err) {
@@ -378,12 +506,14 @@ function ScanPageContent() {
   const handleReset = () => {
     setCompressed(null);
     setImageHash(null);
+    setPerceptualHash(null);
     setDuplicateWarning(null);
     setBatchRows(null);
     setExtractError(null);
     setSaveError(null);
     setUncertainFields([]);
     setSharedNotice(false);
+    setCacheHit(false);
     setSavedOfflinePending(false);
     setStage("idle");
   };
@@ -395,7 +525,6 @@ function ScanPageContent() {
         <p className="text-sm text-muted-foreground">{t.scan.subtitle}</p>
       </div>
 
-      {/* V3 One-Sentence / Voice Quick Log */}
       {stage === "idle" && <QuickVoiceLog />}
 
       {!isOnline && (
@@ -503,6 +632,15 @@ function ScanPageContent() {
 
       {stage === "review" && (
         <div className="space-y-4">
+          {cacheHit && (
+            <div className="flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs text-emerald-800">
+              <Zap className="h-3.5 w-3.5" />
+              {lang === "en"
+                ? "Instant cache hit — 0ms & 0 AI quota used."
+                : "命中本地识别缓存 — 0 毫秒秒出结果，未消耗 AI 额度。"}
+            </div>
+          )}
+
           {duplicateWarning && (
             <div className="flex items-start gap-2.5 rounded-lg border border-amber-400 bg-amber-50 p-3 text-xs text-amber-900">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
@@ -539,7 +677,9 @@ function ScanPageContent() {
                       type="button"
                       variant="outline"
                       size="sm"
-                      onClick={() => void runExtraction(compressed, imageHash)}
+                      onClick={() =>
+                        void runExtraction(compressed, imageHash, perceptualHash, true)
+                      }
                       className="h-8 gap-1.5 text-xs"
                     >
                       <Sparkles className="h-3.5 w-3.5" />

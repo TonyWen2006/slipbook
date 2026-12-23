@@ -1,7 +1,16 @@
 "use client";
 
-import React, { useState } from "react";
-import { Plus, Trash2, AlertCircle, Loader2, ShieldCheck, Repeat } from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { useLiveQuery } from "dexie-react-hooks";
+import {
+  Plus,
+  Trash2,
+  AlertCircle,
+  Loader2,
+  ShieldCheck,
+  Repeat,
+  Wand2,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -14,6 +23,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { db } from "@/lib/db/dexie";
+import { recordManualCategoryOverride } from "@/lib/rules-engine";
 import {
   CURRENCIES,
   EXPENSE_CATEGORIES,
@@ -21,16 +32,22 @@ import {
   type Currency,
   type ExpenseCategory,
   type ExpenseItem,
+  type TransactionType,
 } from "@/lib/types/expense";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export interface ExpenseFormValues {
+  type?: TransactionType;
+  account_id?: string;
+  to_account_id?: string | null;
+  parent_id?: string | null;
   merchant_name: string;
   transaction_date: string;
   total_amount: number;
   currency: Currency;
   category: ExpenseCategory;
+  subcategory_id?: string | null;
   items: ExpenseItem[];
   notes: string;
   tags: string[];
@@ -58,6 +75,22 @@ export function ExpenseForm({
 }: ExpenseFormProps) {
   const { t, lang } = useI18n();
 
+  const accounts =
+    useLiveQuery(
+      () => db.accounts.filter((a) => !a.archived).toArray(),
+      []
+    ) ?? [];
+  const categories = useLiveQuery(() => db.categories.toArray(), []) ?? [];
+
+  const [txType, setTxType] = useState<TransactionType>(
+    initialValues?.type ?? "expense"
+  );
+  const [accountId, setAccountId] = useState<string>(
+    initialValues?.account_id ?? "acc-octopus"
+  );
+  const [toAccountId, setToAccountId] = useState<string>(
+    initialValues?.to_account_id ?? "acc-bank"
+  );
   const [merchantName, setMerchantName] = useState(
     initialValues?.merchant_name ?? ""
   );
@@ -75,6 +108,9 @@ export function ExpenseForm({
   const [category, setCategory] = useState<ExpenseCategory>(
     initialValues?.category ?? "other"
   );
+  const [subcategoryId, setSubcategoryId] = useState<string>(
+    initialValues?.subcategory_id ?? "none"
+  );
   const [items, setItems] = useState<ExpenseItem[]>(
     initialValues?.items ?? []
   );
@@ -91,13 +127,47 @@ export function ExpenseForm({
   const [isRecurring, setIsRecurring] = useState(
     Boolean(initialValues?.is_recurring)
   );
+  const [learnRulePrompt, setLearnRulePrompt] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const subCategories = useMemo(
+    () =>
+      categories.filter((c) => c.parent_id === `cat-${category}`),
+    [categories, category]
+  );
 
   const isUncertain = (field: string) => uncertainFields.includes(field);
   const highlightClass = (field: string) =>
     isUncertain(field)
-      ? "border-neutral-900 ring-1 ring-neutral-900 bg-neutral-50 dark:border-neutral-200 dark:ring-neutral-200 dark:bg-neutral-900"
+      ? "border-amber-500 ring-1 ring-amber-500 bg-amber-50/40 dark:bg-amber-950/20"
       : "";
+
+  const handleCategoryChange = (next: ExpenseCategory) => {
+    setCategory(next);
+    setSubcategoryId("none");
+    if (merchantName.trim() && next !== initialValues?.category) {
+      if (recordManualCategoryOverride(merchantName, next)) {
+        setLearnRulePrompt(true);
+      }
+    }
+  };
+
+  const handleCreateLearnedRule = async () => {
+    if (!merchantName.trim()) return;
+    await db.rules.put({
+      id: crypto.randomUUID(),
+      name: `${merchantName.trim()} → ${t.categories[category]}`,
+      priority: 10,
+      enabled: true,
+      when: { merchantContains: merchantName.trim() },
+      then: {
+        category,
+        subcategoryId: subcategoryId !== "none" ? subcategoryId : undefined,
+      },
+      created_at: new Date().toISOString(),
+    });
+    setLearnRulePrompt(false);
+  };
 
   const handleAddItem = () => {
     setItems((prev) => [
@@ -129,7 +199,9 @@ export function ExpenseForm({
     e.preventDefault();
     setError(null);
 
-    const trimmedMerchant = merchantName.trim();
+    const trimmedMerchant =
+      merchantName.trim() ||
+      (txType === "transfer" ? (lang === "en" ? "Transfer" : "账户转账") : "");
     if (!trimmedMerchant) {
       setError(t.form.requiredMerchant);
       return;
@@ -164,11 +236,16 @@ export function ExpenseForm({
       .filter(Boolean);
 
     await onSubmit({
+      type: txType,
+      account_id: accountId,
+      to_account_id: txType === "transfer" ? toAccountId : null,
+      parent_id: initialValues?.parent_id ?? null,
       merchant_name: trimmedMerchant,
       transaction_date: transactionDate || getTodayISO(),
       total_amount: Number(parsedAmount.toFixed(2)),
       currency,
       category,
+      subcategory_id: subcategoryId !== "none" ? subcategoryId : null,
       items: cleanedItems,
       notes: notes.trim(),
       tags: Array.from(new Set(parsedTags)),
@@ -178,17 +255,43 @@ export function ExpenseForm({
     });
   };
 
+  const typeOptions: { id: TransactionType; label: string }[] = [
+    { id: "expense", label: lang === "en" ? "Expense" : "支出" },
+    { id: "income", label: lang === "en" ? "Income" : "收入" },
+    { id: "transfer", label: lang === "en" ? "Transfer" : "转账" },
+    { id: "refund", label: lang === "en" ? "Refund" : "退款" },
+  ];
+
   return (
-    <form onSubmit={handleFormSubmit} className="space-y-5">
+    <form onSubmit={handleFormSubmit} className="space-y-4">
       {uncertainFields.length > 0 && (
-        <div className="flex items-start gap-2.5 rounded-lg border border-neutral-900 bg-neutral-50 p-3 text-xs dark:border-neutral-200 dark:bg-neutral-900">
-          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+        <div className="flex items-start gap-2.5 rounded-lg border border-amber-400 bg-amber-50 p-3 text-xs text-amber-900">
+          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
           <div>
-            <p className="font-semibold">{t.scan.lowConfidenceTitle}</p>
-            <p className="text-muted-foreground mt-0.5">
-              {t.scan.lowConfidenceDesc}
+            <p className="font-semibold">
+              {t.scan.lowConfidenceTitle} ({uncertainFields.length})
             </p>
+            <p className="opacity-80 mt-0.5">{t.scan.lowConfidenceDesc}</p>
           </div>
+        </div>
+      )}
+
+      {learnRulePrompt && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900">
+          <span className="inline-flex items-center gap-1.5">
+            <Wand2 className="h-3.5 w-3.5 text-indigo-600" />
+            {lang === "en"
+              ? `Always categorize "${merchantName}" as ${t.categories[category]}?`
+              : `以后「${merchantName}」都自动归类为「${t.categories[category]}」？`}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => void handleCreateLearnedRule()}
+            className="h-7 px-2.5 text-xs"
+          >
+            {lang === "en" ? "Save Rule" : "好，记住"}
+          </Button>
         </div>
       )}
 
@@ -197,6 +300,70 @@ export function ExpenseForm({
           {error}
         </div>
       )}
+
+      {/* Transaction Type Switcher */}
+      <div className="grid grid-cols-4 gap-1 rounded-lg border border-border bg-secondary/40 p-1">
+        {typeOptions.map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => setTxType(opt.id)}
+            className={cn(
+              "rounded-md py-1.5 text-xs font-medium transition-colors",
+              txType === opt.id
+                ? "bg-background text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Account(s) */}
+      <div className={cn("grid gap-3", txType === "transfer" ? "grid-cols-2" : "grid-cols-1")}>
+        <div className="space-y-1.5">
+          <Label>
+            {txType === "transfer"
+              ? lang === "en"
+                ? "From Account"
+                : "转出账户"
+              : lang === "en"
+                ? "Account / Payment"
+                : "支付账户"}
+          </Label>
+          <Select value={accountId} onValueChange={setAccountId} disabled={isSubmitting}>
+            <SelectTrigger className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {accounts.map((acc) => (
+                <SelectItem key={acc.id} value={acc.id}>
+                  {acc.name} ({acc.currency})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        {txType === "transfer" && (
+          <div className="space-y-1.5">
+            <Label>{lang === "en" ? "To Account" : "转入账户"}</Label>
+            <Select value={toAccountId} onValueChange={setToAccountId} disabled={isSubmitting}>
+              <SelectTrigger className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {accounts.map((acc) => (
+                  <SelectItem key={acc.id} value={acc.id}>
+                    {acc.name} ({acc.currency})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        )}
+      </div>
 
       {/* Merchant */}
       <div className="space-y-1.5">
@@ -260,7 +427,7 @@ export function ExpenseForm({
         </div>
       </div>
 
-      {/* Date + Category */}
+      {/* Date + Category + Subcategory */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
@@ -288,7 +455,7 @@ export function ExpenseForm({
           </div>
           <Select
             value={category}
-            onValueChange={(v) => setCategory(v as ExpenseCategory)}
+            onValueChange={(v) => handleCategoryChange(v as ExpenseCategory)}
             disabled={isSubmitting}
           >
             <SelectTrigger className={cn("w-full", highlightClass("category"))}>
@@ -304,6 +471,31 @@ export function ExpenseForm({
           </Select>
         </div>
       </div>
+
+      {subCategories.length > 0 && (
+        <div className="space-y-1.5">
+          <Label>{lang === "en" ? "Subcategory (Optional)" : "二级分类（可选）"}</Label>
+          <Select
+            value={subcategoryId}
+            onValueChange={setSubcategoryId}
+            disabled={isSubmitting}
+          >
+            <SelectTrigger className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="none">
+                {lang === "en" ? "— None —" : "— 不选二级分类 —"}
+              </SelectItem>
+              {subCategories.map((sub) => (
+                <SelectItem key={sub.id} value={sub.id}>
+                  {lang === "en" ? sub.name_en : sub.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
 
       {/* Line Items */}
       <div className="space-y-2">
@@ -323,7 +515,7 @@ export function ExpenseForm({
         </div>
 
         {items.length === 0 ? (
-          <p className="rounded-md border border-dashed border-border py-3 text-center text-xs text-muted-foreground">
+          <p className="rounded-md border border-dashed border-border py-2.5 text-center text-xs text-muted-foreground">
             {t.form.noItems}
           </p>
         ) : (
@@ -335,9 +527,7 @@ export function ExpenseForm({
               >
                 <Input
                   value={item.name}
-                  onChange={(e) =>
-                    handleUpdateItem(idx, { name: e.target.value })
-                  }
+                  onChange={(e) => handleUpdateItem(idx, { name: e.target.value })}
                   placeholder={t.form.itemName}
                   className="col-span-5 h-8 text-xs"
                   disabled={isSubmitting}
@@ -348,11 +538,8 @@ export function ExpenseForm({
                   min="1"
                   value={item.quantity}
                   onChange={(e) =>
-                    handleUpdateItem(idx, {
-                      quantity: Number(e.target.value) || 1,
-                    })
+                    handleUpdateItem(idx, { quantity: Number(e.target.value) || 1 })
                   }
-                  placeholder={t.form.qty}
                   className="col-span-2 h-8 text-xs font-mono"
                   disabled={isSubmitting}
                 />
@@ -369,7 +556,6 @@ export function ExpenseForm({
                       unit_price: Number((total / qty).toFixed(2)),
                     });
                   }}
-                  placeholder={t.form.totalPrice}
                   className="col-span-4 h-8 text-xs font-mono"
                   disabled={isSubmitting}
                 />
@@ -389,7 +575,7 @@ export function ExpenseForm({
         )}
       </div>
 
-      {/* V3 Smart Flags: Warranty Archive & Recurring Subscription */}
+      {/* Smart Flags */}
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-secondary/40 p-2.5 text-xs">
         <button
           type="button"
@@ -436,7 +622,7 @@ export function ExpenseForm({
         </button>
       </div>
 
-      {/* Tags */}
+      {/* Tags + Notes */}
       <div className="space-y-1.5">
         <Label htmlFor="tags">{t.form.tags}</Label>
         <Input
@@ -448,7 +634,6 @@ export function ExpenseForm({
         />
       </div>
 
-      {/* Notes */}
       <div className="space-y-1.5">
         <Label htmlFor="notes">{t.form.notes}</Label>
         <Textarea
@@ -461,8 +646,7 @@ export function ExpenseForm({
         />
       </div>
 
-      {/* Submit */}
-      <div className="flex flex-col sm:flex-row gap-2 pt-2">
+      <div className="flex flex-col sm:flex-row gap-2 pt-1">
         <Button type="submit" disabled={isSubmitting} className="flex-1 h-10">
           {isSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
           {submitLabel}

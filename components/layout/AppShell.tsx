@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useLiveQuery } from "dexie-react-hooks";
 import {
   LayoutDashboard,
   ScanLine,
@@ -14,8 +15,10 @@ import {
   WifiOff,
   Cloud,
   HardDrive,
+  FileSpreadsheet,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { db } from "@/lib/db/dexie";
 import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 import { cn } from "@/lib/utils";
@@ -30,6 +33,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const { isOnline, cloudSyncEnabled, userEmail, syncing } = useLocalApp();
   const [installEvent, setInstallEvent] =
     useState<BeforeInstallPromptEvent | null>(null);
+
+  const pendingCount =
+    useLiveQuery(
+      () =>
+        db.expenses
+          .filter(
+            (e) =>
+              e.sync_status === "pending" || e.sync_status === "pending_extract"
+          )
+          .count(),
+      []
+    ) ?? 0;
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -46,38 +61,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setInstallEvent(null);
   };
 
-  const navItems = [
-    {
-      href: "/dashboard",
-      label: lang === "en" ? "Dashboard" : "看板",
-      icon: LayoutDashboard,
-    },
-    {
-      href: "/expenses",
-      label: lang === "en" ? "Expenses" : "账单",
-      icon: ReceiptText,
-    },
-    {
-      href: "/scan",
-      label: lang === "en" ? "Scan" : "记一笔",
-      icon: ScanLine,
-      primary: true,
-    },
-    {
-      href: "/insights",
-      label: lang === "en" ? "Insights" : "洞察",
-      icon: TrendingUp,
-    },
-    {
-      href: "/assistant",
-      label: lang === "en" ? "AI Chat" : "查账",
-      icon: Sparkles,
-    },
+  const desktopNav = [
+    { href: "/dashboard", label: lang === "en" ? "Dashboard" : "看板", icon: LayoutDashboard },
+    { href: "/scan", label: lang === "en" ? "Scan" : "记一笔", icon: ScanLine },
+    { href: "/expenses", label: lang === "en" ? "Expenses" : "账单", icon: ReceiptText },
+    { href: "/reconcile", label: lang === "en" ? "Reconcile" : "导入对账", icon: FileSpreadsheet },
+    { href: "/insights", label: lang === "en" ? "Insights" : "洞察", icon: TrendingUp },
+    { href: "/assistant", label: lang === "en" ? "AI Chat" : "查账", icon: Sparkles },
+  ];
+
+  const mobileNav = [
+    { href: "/dashboard", label: lang === "en" ? "Home" : "看板", icon: LayoutDashboard },
+    { href: "/expenses", label: lang === "en" ? "Bills" : "账单", icon: ReceiptText },
+    { href: "/scan", label: lang === "en" ? "Scan" : "记一笔", icon: ScanLine, primary: true },
+    { href: "/reconcile", label: lang === "en" ? "Match" : "对账", icon: FileSpreadsheet },
+    { href: "/insights", label: lang === "en" ? "Insights" : "洞察", icon: TrendingUp },
   ];
 
   return (
     <div className="min-h-screen bg-background text-foreground flex flex-col">
-      {/* Top Header */}
       <header className="sticky top-0 z-40 border-b border-border bg-background/95 backdrop-blur">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
           <Link
@@ -90,9 +92,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <span className="text-sm sm:text-base">Receipt Tracker</span>
           </Link>
 
-          {/* Desktop Navigation */}
-          <nav className="hidden md:flex items-center gap-1">
-            {navItems.map((item) => {
+          <nav className="hidden md:flex items-center gap-0.5">
+            {desktopNav.map((item) => {
               const Icon = item.icon;
               const active = pathname === item.href;
               return (
@@ -100,25 +101,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   key={item.href}
                   href={item.href}
                   className={cn(
-                    "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
+                    "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
                     active
                       ? "bg-primary text-primary-foreground"
                       : "text-muted-foreground hover:bg-secondary hover:text-foreground"
                   )}
                 >
-                  <Icon className="h-4 w-4" />
+                  <Icon className="h-3.5 w-3.5" />
                   {item.label}
                 </Link>
               );
             })}
           </nav>
 
-          {/* Right Status + Actions */}
           <div className="flex items-center gap-1.5">
             {!isOnline ? (
               <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
                 <WifiOff className="h-3 w-3" />
                 {lang === "en" ? "Offline" : "离线"}
+                {pendingCount > 0 ? ` (${pendingCount})` : ""}
               </span>
             ) : cloudSyncEnabled && userEmail ? (
               <Link
@@ -129,10 +130,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 {syncing
                   ? lang === "en"
                     ? "Syncing..."
-                    : "同步中..."
-                  : lang === "en"
-                    ? "Synced"
-                    : "云同步"}
+                    : "同步中"
+                  : pendingCount > 0
+                    ? `${pendingCount} pending`
+                    : lang === "en"
+                      ? "Synced"
+                      : "云同步"}
               </Link>
             ) : (
               <Link
@@ -140,9 +143,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 className="hidden sm:inline-flex items-center gap-1 rounded-full border border-border bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
               >
                 <HardDrive className="h-3 w-3" />
-                {lang === "en" ? "Local" : "本地模式"}
+                {lang === "en" ? "Local" : "本地"}
               </Link>
             )}
+
+            <Link
+              href="/assistant"
+              className={cn(
+                "md:hidden inline-flex h-8 w-8 items-center justify-center rounded-md",
+                pathname === "/assistant"
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:bg-secondary"
+              )}
+              title="AI Chat"
+            >
+              <Sparkles className="h-4 w-4" />
+            </Link>
 
             {installEvent && (
               <Button
@@ -183,15 +199,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 md:pb-10">
         {children}
       </main>
 
-      {/* Mobile Bottom Navigation */}
       <nav className="fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-background/95 backdrop-blur md:hidden pb-safe">
         <div className="mx-auto grid h-16 max-w-md grid-cols-5 items-center px-2">
-          {navItems.map((item) => {
+          {mobileNav.map((item) => {
             const Icon = item.icon;
             const active = pathname === item.href;
             if (item.primary) {

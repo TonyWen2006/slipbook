@@ -13,6 +13,7 @@ import {
   Download,
   Archive,
   ShieldCheck,
+  RotateCcw,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -33,6 +34,7 @@ import { SplitTools } from "@/components/expenses/SplitTools";
 import {
   db,
   getLocalImageBlob,
+  localCreateExpense,
   localDeleteExpense,
   localUpdateExpense,
 } from "@/lib/db/dexie";
@@ -45,6 +47,7 @@ import {
   CATEGORY_BADGE_STYLES,
   EXPENSE_CATEGORIES,
   formatMoney,
+  getTodayISO,
   type Expense,
 } from "@/lib/types/expense";
 import { useI18n } from "@/lib/i18n";
@@ -53,10 +56,11 @@ import { cn } from "@/lib/utils";
 
 export default function ExpensesPage() {
   const { t, lang } = useI18n();
-  const { cloudSyncEnabled, isOnline, triggerSync } = useLocalApp();
+  const { cloudSyncEnabled, isOnline, userId, triggerSync } = useLocalApp();
 
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("all");
+  const [accountFilter, setAccountFilter] = useState("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [onlyReimburse, setOnlyReimburse] = useState(false);
@@ -79,18 +83,23 @@ export default function ExpensesPage() {
           .toArray(),
       []
     ) ?? [];
+  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
+  const accountMap = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a.name])),
+    [accounts]
+  );
 
   const expenses = useMemo(() => {
     const kw = search.trim().toLowerCase();
     return allExpenses.filter((e) => {
       if (category !== "all" && e.category !== category) return false;
+      if (accountFilter !== "all" && e.account_id !== accountFilter) return false;
       if (startDate && e.transaction_date < startDate) return false;
       if (endDate && e.transaction_date > endDate) return false;
       if (
         onlyReimburse &&
         !e.tags.some(
-          (tag) =>
-            tag.toLowerCase() === "reimburse" || tag.includes("报销")
+          (tag) => tag.toLowerCase() === "reimburse" || tag.includes("报销")
         )
       ) {
         return false;
@@ -105,7 +114,7 @@ export default function ExpensesPage() {
       }
       return true;
     });
-  }, [allExpenses, search, category, startDate, endDate, onlyReimburse]);
+  }, [allExpenses, search, category, accountFilter, startDate, endDate, onlyReimburse]);
 
   const openDetail = async (expense: Expense) => {
     setSelected(expense);
@@ -114,7 +123,7 @@ export default function ExpensesPage() {
 
     if (expense.local_image_id) {
       setLoadingImage(true);
-      const blob = await getLocalImageBlob(expense.local_image_id);
+      const blob = await getLocalImageBlob(expense.local_image_id, true);
       if (blob) {
         setImagePreviewUrl(URL.createObjectURL(blob));
         setLoadingImage(false);
@@ -160,6 +169,39 @@ export default function ExpensesPage() {
     }
   };
 
+  const handleRecordRefund = async () => {
+    if (!selected) return;
+    const raw = window.prompt(
+      lang === "en"
+        ? `Enter refund amount for ${selected.merchant_name} (${selected.currency}):`
+        : `输入「${selected.merchant_name}」的退款金额（${selected.currency}）：`,
+      String(selected.total_amount)
+    );
+    if (!raw) return;
+    const amt = Number(raw);
+    if (!Number.isFinite(amt) || amt <= 0) return;
+
+    await localCreateExpense(
+      {
+        type: "refund",
+        account_id: selected.account_id || "acc-octopus",
+        parent_id: selected.id,
+        merchant_name: `${selected.merchant_name} (${lang === "en" ? "Refund" : "退款"})`,
+        transaction_date: getTodayISO(),
+        total_amount: Number(amt.toFixed(2)),
+        currency: selected.currency,
+        category: selected.category,
+        subcategory_id: selected.subcategory_id,
+        items: [],
+        notes: `Refund for ${selected.merchant_name} (${selected.transaction_date})`,
+        tags: ["refund"],
+        status: "confirmed",
+      },
+      { userId, cloudSyncEnabled }
+    );
+    closeDetail();
+  };
+
   const handleDelete = async () => {
     if (!selected) return;
     if (!window.confirm(t.expenses.confirmDelete)) return;
@@ -190,13 +232,19 @@ export default function ExpensesPage() {
   const resetFilters = () => {
     setSearch("");
     setCategory("all");
+    setAccountFilter("all");
     setStartDate("");
     setEndDate("");
     setOnlyReimburse(false);
   };
 
   const hasFilters = Boolean(
-    search || category !== "all" || startDate || endDate || onlyReimburse
+    search ||
+      category !== "all" ||
+      accountFilter !== "all" ||
+      startDate ||
+      endDate ||
+      onlyReimburse
   );
 
   return (
@@ -240,7 +288,6 @@ export default function ExpensesPage() {
         </div>
       </div>
 
-      {/* Filter Bar */}
       <Card className="border-border shadow-none">
         <CardContent className="pt-4 space-y-3">
           <div className="relative">
@@ -253,7 +300,7 @@ export default function ExpensesPage() {
             />
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
             <Select value={category} onValueChange={setCategory}>
               <SelectTrigger className="w-full">
                 <SelectValue />
@@ -268,18 +315,32 @@ export default function ExpensesPage() {
               </SelectContent>
             </Select>
 
+            <Select value={accountFilter} onValueChange={setAccountFilter}>
+              <SelectTrigger className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">
+                  {lang === "en" ? "All Accounts" : "全部账户"}
+                </SelectItem>
+                {accounts.map((acc) => (
+                  <SelectItem key={acc.id} value={acc.id}>
+                    {acc.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
             <Input
               type="date"
               value={startDate}
               onChange={(e) => setStartDate(e.target.value)}
-              aria-label={t.expenses.startDate}
             />
 
             <Input
               type="date"
               value={endDate}
               onChange={(e) => setEndDate(e.target.value)}
-              aria-label={t.expenses.endDate}
             />
           </div>
 
@@ -311,7 +372,6 @@ export default function ExpensesPage() {
         </CardContent>
       </Card>
 
-      {/* Expense List */}
       {expenses.length === 0 ? (
         <Card className="border-border shadow-none">
           <CardContent className="flex flex-col items-center justify-center gap-3 py-14 text-center">
@@ -321,60 +381,91 @@ export default function ExpensesPage() {
         </Card>
       ) : (
         <div className="divide-y divide-border rounded-xl border border-border bg-card overflow-hidden">
-          {expenses.map((expense) => (
-            <button
-              key={expense.id}
-              type="button"
-              onClick={() => void openDetail(expense)}
-              className="flex w-full items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-secondary/60"
-            >
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate font-medium text-sm">
-                    {expense.merchant_name}
-                  </span>
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      "shrink-0 text-[11px]",
-                      CATEGORY_BADGE_STYLES[expense.category]
-                    )}
-                  >
-                    {t.categories[expense.category]}
-                  </Badge>
-                  {expense.is_warranty && (
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                  <span className="font-mono">{expense.transaction_date}</span>
-                  {expense.items.length > 0 && (
-                    <span>
-                      ·{" "}
-                      {t.expenses.itemsCount.replace(
-                        "{count}",
-                        String(expense.items.length)
+          {expenses.map((expense) => {
+            const txType = expense.type ?? "expense";
+            const accName = expense.account_id
+              ? accountMap.get(expense.account_id)
+              : undefined;
+            return (
+              <button
+                key={expense.id}
+                type="button"
+                onClick={() => void openDetail(expense)}
+                className="flex w-full items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-secondary/60"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="truncate font-medium text-sm">
+                      {expense.merchant_name}
+                    </span>
+                    <Badge
+                      variant="outline"
+                      className={cn(
+                        "shrink-0 text-[11px]",
+                        CATEGORY_BADGE_STYLES[expense.category]
                       )}
-                    </span>
-                  )}
-                  {expense.tags.slice(0, 3).map((tag) => (
-                    <span key={tag} className="text-foreground/70">
-                      #{tag}
-                    </span>
-                  ))}
-                </div>
-              </div>
+                    >
+                      {t.categories[expense.category]}
+                    </Badge>
+                    {txType !== "expense" && (
+                      <Badge variant="secondary" className="text-[10px]">
+                        {txType === "income"
+                          ? lang === "en"
+                            ? "Income"
+                            : "收入"
+                          : txType === "refund"
+                            ? lang === "en"
+                              ? "Refund"
+                              : "退款"
+                            : lang === "en"
+                              ? "Transfer"
+                              : "转账"}
+                      </Badge>
+                    )}
+                    {expense.is_warranty && (
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                    )}
+                  </div>
 
-              <div className="shrink-0 text-right font-mono text-sm font-semibold">
-                {formatMoney(expense.total_amount, expense.currency)}
-              </div>
-            </button>
-          ))}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                    <span className="font-mono">{expense.transaction_date}</span>
+                    {accName && <span>· {accName}</span>}
+                    {expense.items.length > 0 && (
+                      <span>
+                        ·{" "}
+                        {t.expenses.itemsCount.replace(
+                          "{count}",
+                          String(expense.items.length)
+                        )}
+                      </span>
+                    )}
+                    {expense.tags.slice(0, 3).map((tag) => (
+                      <span key={tag} className="text-foreground/70">
+                        #{tag}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div
+                  className={cn(
+                    "shrink-0 text-right font-mono text-sm font-semibold",
+                    txType === "income" || txType === "refund"
+                      ? "text-emerald-600"
+                      : txType === "transfer"
+                        ? "text-muted-foreground"
+                        : ""
+                  )}
+                >
+                  {txType === "income" || txType === "refund" ? "+" : ""}
+                  {formatMoney(expense.total_amount, expense.currency)}
+                </div>
+              </button>
+            );
+          })}
         </div>
       )}
 
-      {/* Slide-over Detail, Edit & Split Drawer */}
       {selected && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-[1px]"
@@ -388,14 +479,27 @@ export default function ExpensesPage() {
               <h2 className="text-base font-semibold">
                 {t.expenses.detailTitle}
               </h2>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={closeDetail}
-                aria-label={t.expenses.close}
-              >
-                <X className="h-4 w-4" />
-              </Button>
+              <div className="flex items-center gap-1">
+                {(selected.type ?? "expense") === "expense" && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void handleRecordRefund()}
+                    className="h-7 gap-1 text-xs"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    {lang === "en" ? "Refund" : "关联退款"}
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={closeDetail}
+                  aria-label={t.expenses.close}
+                >
+                  <X className="h-4 w-4" />
+                </Button>
+              </div>
             </div>
 
             {(selected.local_image_id || selected.receipt_image_path) && (
@@ -425,7 +529,6 @@ export default function ExpensesPage() {
               </div>
             )}
 
-            {/* V2 AA Split & Category Split */}
             <SplitTools expense={selected} onSplitComplete={closeDetail} />
 
             {drawerError && (
@@ -437,11 +540,16 @@ export default function ExpensesPage() {
             <ExpenseForm
               key={selected.id}
               initialValues={{
+                type: selected.type ?? "expense",
+                account_id: selected.account_id ?? "acc-octopus",
+                to_account_id: selected.to_account_id,
+                parent_id: selected.parent_id,
                 merchant_name: selected.merchant_name,
                 transaction_date: selected.transaction_date,
                 total_amount: selected.total_amount,
                 currency: selected.currency,
                 category: selected.category,
+                subcategory_id: selected.subcategory_id,
                 items: selected.items,
                 notes: selected.notes,
                 tags: selected.tags,
