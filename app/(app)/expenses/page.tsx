@@ -74,6 +74,9 @@ export default function ExpensesPage() {
   const [loadingImage, setLoadingImage] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [showRefundInput, setShowRefundInput] = useState(false);
+  const [refundAmountInput, setRefundAmountInput] = useState("");
   const [exportingZip, setExportingZip] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
 
@@ -159,6 +162,9 @@ export default function ExpensesPage() {
     setSelected(null);
     setImagePreviewUrl(null);
     setDrawerError(null);
+    setConfirmingDelete(false);
+    setShowRefundInput(false);
+    setRefundAmountInput("");
   };
 
   const handleUpdate = async (values: ExpenseFormValues) => {
@@ -182,20 +188,25 @@ export default function ExpensesPage() {
     }
   };
 
-  const handleRecordRefund = async () => {
+  const handleOpenRefund = () => {
     if (!selected) return;
-    const raw = window.prompt(
-      lang === "en"
-        ? `Enter refund amount for ${selected.merchant_name} (${selected.currency}):`
-        : `输入「${selected.merchant_name}」的退款金额（${selected.currency}）：`,
-      String(selected.total_amount)
-    );
-    if (!raw) return;
-    const amt = Number(raw);
-    if (!Number.isFinite(amt) || amt <= 0) return;
+    setRefundAmountInput(String(selected.total_amount));
+    setShowRefundInput(true);
+  };
+
+  const handleConfirmRefund = async () => {
+    if (!selected) return;
+    const amt = Number(refundAmountInput);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setDrawerError(
+        lang === "en" ? "Enter a valid refund amount." : "请输入有效的退款金额。"
+      );
+      return;
+    }
 
     await localCreateExpense(
       {
+        ledger_id: activeLedgerId,
         type: "refund",
         account_id: selected.account_id || "acc-octopus",
         parent_id: selected.id,
@@ -217,7 +228,10 @@ export default function ExpensesPage() {
 
   const handleDelete = async () => {
     if (!selected) return;
-    if (!window.confirm(t.expenses.confirmDelete)) return;
+    if (!confirmingDelete) {
+      setConfirmingDelete(true);
+      return;
+    }
 
     setDeleting(true);
     try {
@@ -553,7 +567,7 @@ export default function ExpensesPage() {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => void handleRecordRefund()}
+                    onClick={handleOpenRefund}
                     className="h-7 gap-1 text-xs"
                   >
                     <RotateCcw className="h-3 w-3" />
@@ -598,6 +612,40 @@ export default function ExpensesPage() {
               </div>
             )}
 
+            {showRefundInput && (
+              <div className="rounded-xl border border-emerald-300 bg-emerald-50/50 p-3 space-y-2 text-xs">
+                <p className="font-semibold text-emerald-900">
+                  {lang === "en"
+                    ? `Record Refund (${selected.currency})`
+                    : `录入关联退款金额（${selected.currency}）`}
+                </p>
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="number"
+                    step="0.01"
+                    value={refundAmountInput}
+                    onChange={(e) => setRefundAmountInput(e.target.value)}
+                    className="h-8 font-mono text-xs bg-card"
+                  />
+                  <Button
+                    size="sm"
+                    onClick={() => void handleConfirmRefund()}
+                    className="h-8 text-xs shrink-0"
+                  >
+                    {lang === "en" ? "Save Refund" : "确认退款"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setShowRefundInput(false)}
+                    className="h-8 text-xs shrink-0"
+                  >
+                    {lang === "en" ? "Cancel" : "取消"}
+                  </Button>
+                </div>
+              </div>
+            )}
+
             <SplitTools expense={selected} onSplitComplete={closeDetail} />
 
             {drawerError && (
@@ -632,17 +680,25 @@ export default function ExpensesPage() {
               extraActions={
                 <Button
                   type="button"
-                  variant="outline"
+                  variant={confirmingDelete ? "destructive" : "outline"}
                   onClick={handleDelete}
                   disabled={saving || deleting}
-                  className="h-10 gap-1.5 text-destructive hover:text-destructive border-destructive/30"
+                  className={
+                    confirmingDelete
+                      ? "h-10 gap-1.5"
+                      : "h-10 gap-1.5 text-destructive hover:text-destructive border-destructive/30"
+                  }
                 >
                   {deleting ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
                     <Trash2 className="h-4 w-4" />
                   )}
-                  {t.expenses.deleteBtn}
+                  {confirmingDelete
+                    ? lang === "en"
+                      ? "Confirm Delete?"
+                      : "再点一次确认删除"
+                    : t.expenses.deleteBtn}
                 </Button>
               }
             />

@@ -1,6 +1,6 @@
 const SHARE_CACHE_NAME = "receipt-share-target-v1";
 const SHARE_CACHE_KEY = "/__shared-receipt__";
-const APP_SHELL_CACHE = "slipbook-shell-v4";
+const APP_SHELL_CACHE = "slipbook-shell-v5";
 
 self.addEventListener("install", () => {
   self.skipWaiting();
@@ -28,25 +28,30 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 2. Never cache API calls or non-GET requests
-  if (event.request.method !== "GET" || url.pathname.startsWith("/api/")) {
+  // 2. Never intercept API calls, non-GET requests, or Next.js RSC Flight payloads
+  if (
+    event.request.method !== "GET" ||
+    url.pathname.startsWith("/api/") ||
+    url.searchParams.has("_rsc") ||
+    event.request.headers.get("RSC") === "1"
+  ) {
     return;
   }
 
   if (url.origin !== self.location.origin) return;
 
-  // 3. Navigation requests: Network-First (3s timeout) -> cache fallback
-  // Prevents stale HTML referencing deleted Next.js chunks after a new deployment!
+  // 3. Navigation requests: Network-First (8s timeout for mobile resume) -> cache fallback
   if (event.request.mode === "navigate") {
     event.respondWith(networkFirstNavigate(event.request));
     return;
   }
 
-  // 4. Static assets (_next/static, icons, manifest): Cache-First + background update
+  // 4. Static immutable assets (_next/static, icons, manifest, pdf worker)
   if (
     url.pathname.startsWith("/_next/static/") ||
     url.pathname.endsWith(".png") ||
-    url.pathname === "/manifest.json"
+    url.pathname === "/manifest.json" ||
+    url.pathname === "/pdf.worker.min.mjs"
   ) {
     event.respondWith(
       caches.open(APP_SHELL_CACHE).then(async (cache) => {
@@ -68,7 +73,7 @@ async function networkFirstNavigate(request) {
   const cache = await caches.open(APP_SHELL_CACHE);
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
+    const timer = setTimeout(() => controller.abort(), 8000);
     const res = await fetch(request, { signal: controller.signal });
     clearTimeout(timer);
     if (res && res.ok) {
@@ -100,7 +105,8 @@ async function handleShareTarget(request) {
         headers: {
           "Content-Type": inferredType,
           "X-Shared-Filename": encodeURIComponent(
-            file.name || (inferredType === "application/pdf" ? "shared.pdf" : "receipt.jpg")
+            file.name ||
+              (inferredType === "application/pdf" ? "shared.pdf" : "receipt.jpg")
           ),
         },
       });

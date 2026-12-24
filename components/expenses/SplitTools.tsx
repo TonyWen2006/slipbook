@@ -53,6 +53,7 @@ export function SplitTools({ expense, onSplitComplete }: SplitToolsProps) {
     }
   );
   const [splitting, setSplitting] = useState(false);
+  const [splitError, setSplitError] = useState<string | null>(null);
 
   const selectedSubtotal = useMemo(() => {
     if (expense.items.length === 0) return expense.total_amount;
@@ -84,7 +85,19 @@ export function SplitTools({ expense, onSplitComplete }: SplitToolsProps) {
       `${lang === "en" ? `Split (${peopleCount} people)` : `AA（${peopleCount} 人）`}: ${formatMoney(perPerson, expense.currency)} / ${lang === "en" ? "person" : "人"}`,
     ].filter(Boolean);
 
-    await navigator.clipboard.writeText(lines.join("\n"));
+    const text = lines.join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -100,13 +113,14 @@ export function SplitTools({ expense, onSplitComplete }: SplitToolsProps) {
     });
 
     if (grouped.size < 2) {
-      alert(
+      setSplitError(
         lang === "en"
           ? "Assign at least 2 different categories to split."
           : "请至少为明细指定 2 个不同的分类后再拆分。"
       );
       return;
     }
+    setSplitError(null);
 
     setSplitting(true);
     try {
@@ -275,6 +289,10 @@ export function SplitTools({ expense, onSplitComplete }: SplitToolsProps) {
               </div>
             ))}
           </div>
+
+          {splitError && (
+            <p className="text-xs text-destructive">{splitError}</p>
+          )}
 
           <Button
             type="button"

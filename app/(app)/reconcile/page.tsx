@@ -669,7 +669,7 @@ export default function ReconcilePage() {
                 type="file"
                 accept=".csv,.txt,.pdf,application/pdf"
                 onChange={handleFileUpload}
-                className="hidden"
+                className="sr-only"
                 disabled={parsingPdf}
               />
             </label>

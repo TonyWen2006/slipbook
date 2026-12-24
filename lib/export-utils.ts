@@ -50,14 +50,48 @@ export function buildExpensesCsv(expenses: Expense[]): string {
 }
 
 export function downloadBlob(blob: Blob, filename: string): void {
+  const isStandalone =
+    typeof window !== "undefined" &&
+    (window.matchMedia?.("(display-mode: standalone)").matches ||
+      Boolean((navigator as Navigator & { standalone?: boolean }).standalone));
+  const isIOS =
+    typeof navigator !== "undefined" &&
+    (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+
+  // On iOS Standalone PWA, programmatic <a download> on blob: URLs silently fails.
+  // Use the native Share / Save to Files sheet whenever supported.
+  if (
+    isStandalone &&
+    isIOS &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.share === "function"
+  ) {
+    try {
+      const file = new File([blob], filename, {
+        type: blob.type || "application/octet-stream",
+      });
+      if (typeof navigator.canShare === "function" && navigator.canShare({ files: [file] })) {
+        void navigator.share({ files: [file], title: filename }).catch(() => {
+          // User cancelled share sheet
+        });
+        return;
+      }
+    } catch {
+      // fall through to anchor download
+    }
+  }
+
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
+  a.rel = "noopener";
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Longer timeout so slower mobile WebViews finish reading the blob before revocation
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
 export function exportExpensesJson(expenses: Expense[]): void {

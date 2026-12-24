@@ -808,14 +808,14 @@ function ScanPageContent() {
         accept="image/*"
         capture="environment"
         onChange={handleInputChange}
-        className="hidden"
+        className="sr-only"
       />
       <input
         ref={albumInputRef}
         type="file"
         accept="image/*,application/pdf,.pdf"
         onChange={handleInputChange}
-        className="hidden"
+        className="sr-only"
       />
 
       {stage === "idle" && (

@@ -217,7 +217,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      <header className="sticky top-0 z-40 border-b border-border/70 bg-card/85 backdrop-blur-md">
+      <header className="sticky top-0 z-40 border-b border-border/70 bg-card/85 backdrop-blur-md pt-safe">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
           <Link
             href="/dashboard"

@@ -128,6 +128,9 @@ export default function SettingsPage() {
   const [restoreNotice, setRestoreNotice] = useState<string | null>(null);
   const [showInstallSteps, setShowInstallSteps] = useState(false);
   const [installMessage, setInstallMessage] = useState<string | null>(null);
+  const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const [resetConfirmInput, setResetConfirmInput] = useState("");
 
   // Account form state
   const [newAccName, setNewAccName] = useState("");
@@ -279,18 +282,14 @@ export default function SettingsPage() {
     );
   };
 
-  const handleSignOut = async () => {
-    const wipeLocal = window.confirm(
-      lang === "en"
-        ? "Also clear local IndexedDB data on this device?"
-        : "退出登录时是否同时清空本机 IndexedDB 缓存数据？"
-    );
+  const handleSignOut = async (wipeLocal: boolean) => {
     if (isSupabaseConfigured()) {
       const supabase = createClient();
       await supabase.auth.signOut();
     }
     setCloudSyncEnabled(false);
     if (wipeLocal) await localClearAllData();
+    setShowSignOutConfirm(false);
   };
 
   const handleExportFullArchive = async () => {
@@ -359,16 +358,13 @@ export default function SettingsPage() {
   };
 
   const handleSafeClearLocal = async () => {
-    const confirmWord = window.prompt(
-      lang === "en"
-        ? 'A full ZIP backup (including receipt images) will download first. Type "DELETE" to permanently clear local data:'
-        : '清空前会自动下载一份完整 ZIP 备份（含小票原图）。请输入 "DELETE" 确认清空本机所有数据：'
-    );
-    if (confirmWord !== "DELETE") return;
+    if (resetConfirmInput.trim() !== "DELETE") return;
     if (expenses.length > 0) {
       await exportFullArchiveZip();
     }
     await localClearAllData();
+    setShowResetConfirm(false);
+    setResetConfirmInput("");
   };
 
   return (
@@ -924,13 +920,38 @@ export default function SettingsPage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => void handleSignOut()}
+                  onClick={() => setShowSignOutConfirm((v) => !v)}
                   className="gap-1.5 text-xs text-muted-foreground"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                   {lang === "en" ? "Sign Out" : "退出账号"}
                 </Button>
               </div>
+              {showSignOutConfirm && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-secondary/40 p-2.5 text-xs">
+                  <span>
+                    {lang === "en"
+                      ? "Keep or clear local data?"
+                      : "退出时是否保留本机数据？"}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void handleSignOut(false)}
+                    className="h-7 text-xs"
+                  >
+                    {lang === "en" ? "Sign Out (Keep Local)" : "仅退出（保留本机）"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    onClick={() => void handleSignOut(true)}
+                    className="h-7 text-xs"
+                  >
+                    {lang === "en" ? "Sign Out & Wipe Local" : "退出并清空本机"}
+                  </Button>
+                </div>
+              )}
               {syncMessage && <p className="text-xs text-muted-foreground">{syncMessage}</p>}
             </div>
           ) : (
@@ -1026,7 +1047,7 @@ export default function SettingsPage() {
                 type="file"
                 accept=".zip,application/zip,application/json,.json"
                 onChange={handleSelectBackupFile}
-                className="hidden"
+                className="sr-only"
               />
             </label>
           </div>
@@ -1178,13 +1199,50 @@ export default function SettingsPage() {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => void handleSafeClearLocal()}
+                    onClick={() => setShowResetConfirm((v) => !v)}
                     className="gap-1.5 text-xs text-destructive hover:text-destructive border-destructive/30 ml-auto"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     {lang === "en" ? "Reset Local Data" : "清空本机数据"}
                   </Button>
                 </div>
+                {showResetConfirm && (
+                  <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-3 space-y-2 text-xs">
+                    <p className="text-destructive font-medium">
+                      {lang === "en"
+                        ? 'A full ZIP backup will download first. Type "DELETE" to confirm:'
+                        : '清空前会自动导出完整 ZIP 备份。请输入 DELETE 确认清空：'}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        value={resetConfirmInput}
+                        onChange={(e) => setResetConfirmInput(e.target.value)}
+                        placeholder="DELETE"
+                        className="h-8 w-36 font-mono text-xs bg-card"
+                      />
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        disabled={resetConfirmInput.trim() !== "DELETE"}
+                        onClick={() => void handleSafeClearLocal()}
+                        className="h-8 text-xs"
+                      >
+                        {lang === "en" ? "Confirm Reset" : "确认清空"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setShowResetConfirm(false);
+                          setResetConfirmInput("");
+                        }}
+                        className="h-8 text-xs"
+                      >
+                        {lang === "en" ? "Cancel" : "取消"}
+                      </Button>
+                    </div>
+                  </div>
+                )}
                 {cleanupNotice && (
                   <p className="text-xs text-emerald-600">{cleanupNotice}</p>
                 )}
