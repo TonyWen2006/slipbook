@@ -1,6 +1,6 @@
 const SHARE_CACHE_NAME = "receipt-share-target-v1";
 const SHARE_CACHE_KEY = "/__shared-receipt__";
-const APP_SHELL_CACHE = "slipbook-shell-v5";
+const APP_SHELL_CACHE = "slipbook-shell-v6";
 
 self.addEventListener("install", () => {
   self.skipWaiting();
@@ -92,7 +92,10 @@ async function networkFirstNavigate(request) {
 async function handleShareTarget(request) {
   try {
     const formData = await request.formData();
-    const file = formData.get("receipt");
+    const files = formData.getAll("receipt");
+    const file =
+      files.find((f) => f && typeof f.arrayBuffer === "function") ||
+      formData.get("receipt");
 
     if (file && typeof file.arrayBuffer === "function") {
       const cache = await caches.open(SHARE_CACHE_NAME);
@@ -116,5 +119,7 @@ async function handleShareTarget(request) {
     console.error("[sw] share-target failed:", err);
   }
 
-  return Response.redirect("/scan?source=share", 303);
+  // Response.redirect() strictly requires an absolute URL in Service Workers!
+  const targetUrl = new URL("/scan?source=share", self.location.origin).href;
+  return Response.redirect(targetUrl, 303);
 }

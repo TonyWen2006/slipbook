@@ -652,24 +652,26 @@ export default function ReconcilePage() {
               </SelectContent>
             </Select>
 
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:opacity-90">
+            <label className="relative inline-flex cursor-pointer items-center gap-2 rounded-lg bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:opacity-90 overflow-hidden">
               {parsingPdf ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin pointer-events-none" />
               ) : (
-                <Upload className="h-3.5 w-3.5" />
+                <Upload className="h-3.5 w-3.5 pointer-events-none" />
               )}
-              {parsingPdf
-                ? lang === "en"
-                  ? "Reading PDF eStatement..."
-                  : "正在解析 PDF 账单..."
-                : lang === "en"
-                  ? "Choose CSV or PDF"
-                  : "选择 CSV 或 PDF 账单"}
+              <span className="pointer-events-none">
+                {parsingPdf
+                  ? lang === "en"
+                    ? "Reading PDF eStatement..."
+                    : "正在解析 PDF 账单..."
+                  : lang === "en"
+                    ? "Choose CSV or PDF"
+                    : "选择 CSV 或 PDF 账单"}
+              </span>
               <input
                 type="file"
-                accept=".csv,.txt,.pdf,application/pdf"
+                accept=".csv,text/csv,text/plain,application/pdf"
                 onChange={handleFileUpload}
-                className="sr-only"
+                className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
                 disabled={parsingPdf}
               />
             </label>

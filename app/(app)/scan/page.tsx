@@ -802,61 +802,57 @@ function ScanPageContent() {
         </div>
       )}
 
-      <input
-        ref={cameraInputRef}
-        type="file"
-        accept="image/*"
-        capture="environment"
-        onChange={handleInputChange}
-        className="sr-only"
-      />
-      <input
-        ref={albumInputRef}
-        type="file"
-        accept="image/*,application/pdf,.pdf"
-        onChange={handleInputChange}
-        className="sr-only"
-      />
-
       {stage === "idle" && (
         <div className="space-y-4">
           <div className="grid grid-cols-2 gap-3">
-            <Button
-              type="button"
-              onClick={() => cameraInputRef.current?.click()}
-              className="h-28 flex-col gap-2 rounded-xl text-sm font-medium"
-            >
-              <Camera className="h-6 w-6" />
-              {t.scan.takePhoto}
-            </Button>
+            {/* Native direct-tap file inputs overlaid on full buttons — 100% reliable on Android WebAPK / PWA */}
+            <label className="relative flex h-28 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl bg-primary text-primary-foreground text-sm font-medium shadow-xs transition-opacity active:opacity-90 overflow-hidden">
+              <Camera className="h-6 w-6 pointer-events-none" />
+              <span className="pointer-events-none">{t.scan.takePhoto}</span>
+              <input
+                ref={cameraInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={handleInputChange}
+                className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+              />
+            </label>
 
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => albumInputRef.current?.click()}
-              className="h-28 flex-col gap-2 rounded-xl border-border text-sm font-medium"
-            >
-              <ImagePlus className="h-6 w-6" />
-              {t.scan.chooseAlbum}
-            </Button>
+            <label className="relative flex h-28 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-border bg-background text-foreground text-sm font-medium shadow-xs transition-colors hover:bg-secondary/60 active:bg-secondary overflow-hidden">
+              <ImagePlus className="h-6 w-6 pointer-events-none" />
+              <span className="pointer-events-none">{t.scan.chooseAlbum}</span>
+              <input
+                ref={albumInputRef}
+                type="file"
+                accept="image/*,application/pdf"
+                onChange={handleInputChange}
+                className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+              />
+            </label>
           </div>
 
-          <div
+          <label
             onDragOver={(e) => {
               e.preventDefault();
               setIsDragging(true);
             }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={handleDrop}
-            onClick={() => albumInputRef.current?.click()}
-            className={`cursor-pointer rounded-xl border border-dashed p-7 text-center text-xs text-muted-foreground transition-colors ${
+            className={`relative block cursor-pointer rounded-xl border border-dashed p-7 text-center text-xs text-muted-foreground transition-colors overflow-hidden ${
               isDragging
                 ? "border-foreground bg-secondary text-foreground"
                 : "border-border hover:border-foreground/40"
             }`}
           >
-            {t.scan.dropHint}
-          </div>
+            <span className="pointer-events-none">{t.scan.dropHint}</span>
+            <input
+              type="file"
+              accept="image/*,application/pdf"
+              onChange={handleInputChange}
+              className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
+            />
+          </label>
 
           <Button
             type="button"

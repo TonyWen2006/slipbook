@@ -1040,14 +1040,16 @@ export default function SettingsPage() {
               <Download className="h-3.5 w-3.5" />
               {lang === "en" ? "Export CSV" : "导出表格 (CSV)"}
             </Button>
-            <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border px-3 text-xs font-medium hover:bg-secondary">
-              <Upload className="h-3.5 w-3.5" />
-              {lang === "en" ? "Restore (ZIP / JSON)" : "恢复备份 (ZIP / JSON)"}
+            <label className="relative inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border px-3 text-xs font-medium hover:bg-secondary overflow-hidden">
+              <Upload className="h-3.5 w-3.5 pointer-events-none" />
+              <span className="pointer-events-none">
+                {lang === "en" ? "Restore (ZIP / JSON)" : "恢复备份 (ZIP / JSON)"}
+              </span>
               <input
                 type="file"
-                accept=".zip,application/zip,application/json,.json"
+                accept="application/zip,application/json,.zip,.json"
                 onChange={handleSelectBackupFile}
-                className="sr-only"
+                className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
               />
             </label>
           </div>
