@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
@@ -33,6 +33,8 @@ import {
   ExpenseForm,
   type ExpenseFormValues,
 } from "@/components/expenses/ExpenseForm";
+import { ReceiptAttachment } from "@/components/expenses/ReceiptAttachment";
+import { canAttachReceipt } from "@/lib/receipt-evidence";
 import { SplitTools } from "@/components/expenses/SplitTools";
 import {
   db,
@@ -68,6 +70,16 @@ export default function ExpensesPage() {
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [onlyReimburse, setOnlyReimburse] = useState(false);
+  const [onlyMissingReceipt, setOnlyMissingReceipt] = useState(false);
+  const detailRequest = useRef(0);
+  const activeDetailId = useRef<string | null>(null);
+  const previewRef = useRef<string | null>(null);
+
+  useEffect(() => () => {
+    ++detailRequest.current;
+    activeDetailId.current = null;
+    if (previewRef.current?.startsWith("blob:")) URL.revokeObjectURL(previewRef.current);
+  }, []);
 
   const [selected, setSelected] = useState<Expense | null>(null);
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
@@ -108,6 +120,7 @@ export default function ExpensesPage() {
   const expenses = useMemo(() => {
     const kw = search.trim().toLowerCase();
     return allExpenses.filter((e) => {
+      if (onlyMissingReceipt && !canAttachReceipt(e)) return false;
       if (category !== "all" && e.category !== category) return false;
       if (accountFilter !== "all" && e.account_id !== accountFilter) return false;
       if (startDate && e.transaction_date < startDate) return false;
@@ -130,35 +143,40 @@ export default function ExpensesPage() {
       }
       return true;
     });
-  }, [allExpenses, search, category, accountFilter, startDate, endDate, onlyReimburse]);
+  }, [allExpenses, search, category, accountFilter, startDate, endDate, onlyReimburse, onlyMissingReceipt]);
 
+  const releasePreview = () => {
+    if (previewRef.current?.startsWith("blob:")) URL.revokeObjectURL(previewRef.current);
+    previewRef.current = null;
+    setImagePreviewUrl(null);
+  };
   const openDetail = async (expense: Expense) => {
+    const request = ++detailRequest.current;
+    activeDetailId.current = expense.id;
+    releasePreview();
     setSelected(expense);
     setDrawerError(null);
-    setImagePreviewUrl(null);
-
-    if (expense.local_image_id) {
-      setLoadingImage(true);
-      const blob = await getLocalImageBlob(expense.local_image_id, true);
-      if (blob) {
-        setImagePreviewUrl(URL.createObjectURL(blob));
-        setLoadingImage(false);
-        return;
-      }
-    }
-
-    if (expense.receipt_image_path && isOnline) {
-      setLoadingImage(true);
-      const url = await getReceiptSignedUrl(expense.receipt_image_path);
+    setLoadingImage(Boolean(expense.local_image_id || expense.receipt_image_path));
+    try {
+      const blob = expense.local_image_id ? await getLocalImageBlob(expense.local_image_id, true) : null;
+      if (request !== detailRequest.current) return;
+      const url = blob ? URL.createObjectURL(blob) : expense.receipt_image_path && isOnline
+        ? await getReceiptSignedUrl(expense.receipt_image_path) : null;
+      if (request !== detailRequest.current) return;
+      previewRef.current = url;
       setImagePreviewUrl(url);
-      setLoadingImage(false);
+    } catch {
+      // Leave the preview unavailable; the expense itself is still editable.
+    } finally {
+      if (request === detailRequest.current) setLoadingImage(false);
     }
   };
 
   const closeDetail = () => {
-    if (imagePreviewUrl?.startsWith("blob:")) {
-      URL.revokeObjectURL(imagePreviewUrl);
-    }
+    ++detailRequest.current;
+    activeDetailId.current = null;
+    releasePreview();
+    setLoadingImage(false);
     setSelected(null);
     setImagePreviewUrl(null);
     setDrawerError(null);
@@ -268,6 +286,7 @@ export default function ExpensesPage() {
     setStartDate("");
     setEndDate("");
     setOnlyReimburse(false);
+    setOnlyMissingReceipt(false);
   };
 
   const hasFilters = Boolean(
@@ -276,7 +295,7 @@ export default function ExpensesPage() {
       accountFilter !== "all" ||
       startDate ||
       endDate ||
-      onlyReimburse
+      onlyReimburse || onlyMissingReceipt
   );
 
   return (
@@ -446,6 +465,12 @@ export default function ExpensesPage() {
               #reimburse / 报销
             </button>
 
+            <button type="button" aria-pressed={onlyMissingReceipt}
+              onClick={() => setOnlyMissingReceipt(v => !v)}
+              className={cn("rounded-full border px-2.5 py-0.5 text-xs font-medium",
+                onlyMissingReceipt ? "border-primary bg-primary text-primary-foreground" : "border-border text-muted-foreground")}>
+              {lang === "en" ? "Missing receipt" : "缺少凭证"}
+            </button>
             {hasFilters && (
               <Button
                 variant="ghost"
@@ -589,6 +614,15 @@ export default function ExpensesPage() {
                 </Button>
               </div>
             </div>
+
+            {canAttachReceipt(selected) && (
+              <div className="rounded-lg border border-border p-3 space-y-2">
+                <p className="text-xs text-muted-foreground">{lang === "en" ? "No receipt attached" : "此笔账目尚无小票凭证"}</p>
+                <ReceiptAttachment key={selected.id} expense={selected} onAttached={updated => {
+                  if (activeDetailId.current === updated.id) void openDetail(updated);
+                }} />
+              </div>
+            )}
 
             {(selected.local_image_id || selected.receipt_image_path) && (
               <div className="space-y-1.5">

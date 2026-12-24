@@ -3,6 +3,8 @@
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
+import { ReceiptAttachment } from "@/components/expenses/ReceiptAttachment";
+import { receiptAttachmentTargets } from "@/lib/receipt-evidence";
 import { CoachCard, TaskChecklist } from "@/components/onboarding/CoachCard";
 import { TermTip } from "@/components/onboarding/TermTip";
 import {
@@ -146,6 +148,7 @@ export default function ReconcilePage() {
     [monthlyClosures, selectedMonth]
   );
 
+  const attachmentTargets = receiptAttachmentTargets(summary, expenses);
   const reconciliation = summary.report.statementResults;
   const ledgerOnlyExpenses = summary.report.ledgerOnlyExpenses;
 
@@ -950,6 +953,28 @@ export default function ReconcilePage() {
                 </div>
               );
             })}
+          </CardContent>
+        </Card>
+      )}
+
+      {attachmentTargets.length > 0 && (
+        <Card className="border-amber-200 shadow-none">
+          <CardHeader>
+            <CardTitle className="text-base flex items-center gap-2">
+              <FileText className="h-4 w-4" />
+              {lang === "en" ? `Logged, awaiting receipts (${attachmentTargets.length})` : `已记账，待补凭证（${attachmentTargets.length}）`}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="divide-y divide-border">
+            {attachmentTargets.map(expense => (
+              <div key={expense.id} className="flex items-start justify-between gap-3 py-2.5 text-sm">
+                <div className="min-w-0">
+                  <p className="truncate font-medium">{expense.merchant_name}</p>
+                  <p className="font-mono text-xs text-muted-foreground">{expense.transaction_date} · {formatMoney(expense.total_amount, expense.currency)}</p>
+                </div>
+                <ReceiptAttachment expense={expense} />
+              </div>
+            ))}
           </CardContent>
         </Card>
       )}

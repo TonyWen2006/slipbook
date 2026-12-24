@@ -1,5 +1,6 @@
 "use client";
 
+import { attachReceiptMetadata, canAttachReceipt } from "@/lib/receipt-evidence";
 import Dexie, { type Table } from "dexie";
 import { allocateAmount, createFxSnapshot } from "@/lib/ledger-money";
 import { getCachedExchangeRates, getPrimaryCurrency } from "@/lib/exchange-rates";
@@ -217,6 +218,32 @@ export async function saveLocalImage(
   };
   await db.receipt_images.put(record);
   return record;
+}
+
+/** Attach proof and modify the existing expense in one IndexedDB transaction. */
+export async function localAttachReceipt(
+  id: string,
+  ownerId: string,
+  ledgerId: string,
+  image: { blob: Blob; thumbnailBlob: Blob; sha256: string; perceptualHash: string },
+  cloudSyncEnabled: boolean,
+): Promise<Expense> {
+  return db.transaction("rw", db.expenses, db.receipt_images, db.sync_queue, async () => {
+    const existing = await db.expenses.get(id);
+    if (!existing || (existing.user_id !== "local" && existing.user_id !== ownerId) ||
+        (existing.ledger_id ?? "local-default") !== ledgerId || !canAttachReceipt(existing)) {
+      throw new Error("Receipt already exists or expense is unavailable");
+    }
+    const saved = await saveLocalImage(image.blob, image.sha256, image.thumbnailBlob);
+    const updated = attachReceiptMetadata(existing, saved.id, image.sha256, image.perceptualHash,
+      new Date().toISOString(), cloudSyncEnabled);
+    await db.expenses.put(updated);
+    if (updated.sync_status === "pending") {
+      await db.sync_queue.add({ entity_type: "expense", entity_id: id, action: "upsert",
+        created_at: updated.updated_at, retries: 0 });
+    }
+    return updated;
+  });
 }
 
 export async function getLocalImageBlob(
