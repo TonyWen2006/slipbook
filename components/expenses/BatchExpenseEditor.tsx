@@ -1,6 +1,8 @@
 "use client";
 
 import { useLiveQuery } from "dexie-react-hooks";
+import { applyStatementAccount, existingTransferMatches, summarizeBillRows, type StatementDirection } from "@/lib/statement-flow";
+import { useLocalApp } from "@/lib/local-mode";
 import { db } from "@/lib/db/dexie";
 import { INCOME_CATEGORIES, INCOME_OTHER_ID, isIncomeCategoryId } from "@/lib/income";
 import React, { useMemo, useState } from "react";
@@ -33,6 +35,9 @@ export interface BatchRow extends ExpenseFormValues {
   _key: string;
   selected: boolean;
   uncertainFields: string[];
+  statement_direction?: StatementDirection;
+  statement_account_id?: string;
+  duplicateAcknowledged?: boolean;
 }
 
 interface BatchExpenseEditorProps {
@@ -49,25 +54,36 @@ export function BatchExpenseEditor({
   onCancel,
 }: BatchExpenseEditorProps) {
   const { t, lang } = useI18n();
+  const {activeLedgerId,userId}=useLocalApp();
+  const history=useLiveQuery(()=>db.expenses.filter(e=>e.type==="transfer"&&e.status==="confirmed"&&!e.is_deleted&&(e.ledger_id??"local-default")===activeLedgerId&&(e.user_id===userId||e.user_id==="local")).toArray(),[activeLedgerId,userId])??[];
   const accounts = useLiveQuery(()=>db.accounts.filter(a=>!a.archived).toArray(),[]) ?? [];
   const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income" && !c.archived).toArray(),[]) ?? INCOME_CATEGORIES;
   const [rows, setRows] = useState<BatchRow[]>(initialRows);
+  const [statementId,setStatementId]=useState(initialRows[0]?.statement_account_id??"");
   const [error, setError] = useState<string | null>(null);
 
   const selectedRows = useMemo(() => rows.filter((r) => r.selected), [rows]);
 
-  const currencyTotals = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const r of selectedRows) {
-      map.set(r.currency, (map.get(r.currency) ?? 0) + (Number(r.total_amount) || 0));
-    }
-    return Array.from(map.entries());
-  }, [selectedRows]);
-
-  const updateRow = (key: string, patch: Partial<BatchRow>) => {
-    setRows((prev) =>
-      prev.map((row) => (row._key === key ? { ...row, ...patch } : row))
-    );
+  const totals=useMemo(()=>summarizeBillRows(selectedRows,statementId||undefined),[selectedRows,statementId]);
+  const updateRow = (key:string,patch:Partial<BatchRow>) => {
+    setRows(prev=>prev.map(row=>row._key===key?{...row,...patch,duplicateAcknowledged:patch.duplicateAcknowledged??false}:row));
+  };
+  const changeStatementAccount=(id:string)=>{
+    setStatementId(id);
+    setRows(prev=>prev.map(row=>({...applyStatementAccount(row,id,history,accounts),duplicateAcknowledged:false})));
+  };
+  const changeDirection=(row:BatchRow,direction:StatementDirection)=>{
+    updateRow(row._key,applyStatementAccount({...row,statement_direction:direction},row.statement_account_id??(statementId||undefined),history,accounts));
+  };
+  const changeType=(row:BatchRow,type:TransactionType)=>{
+    const direction:StatementDirection=type==="expense"?"out":type==="income"||type==="refund"?"in":row.statement_direction??"unknown";
+    updateRow(row._key,applyStatementAccount({...row,type,statement_direction:direction,category_id:type==="income"?INCOME_OTHER_ID:undefined},
+      row.statement_account_id??(statementId||undefined),history,accounts));
+  };
+  const accountChange=(row:BatchRow,field:"account_id"|"to_account_id",id:string)=>{
+    const patch:Partial<BatchRow>={[field]:id};
+    if(row.type!=="transfer" || (row.statement_direction==="in"&&field==="to_account_id") || (row.statement_direction==="out"&&field==="account_id")) patch.statement_account_id=id;
+    updateRow(row._key,patch);
   };
 
   const removeRow = (key: string) => {
@@ -86,6 +102,9 @@ export function BatchExpenseEditor({
         _key: crypto.randomUUID(),
         selected: true,
         merchant_name: "",
+        account_id: statementId||undefined,
+        statement_account_id: statementId||undefined,
+        statement_direction:"out",
         transaction_date: getTodayISO(),
         total_amount: 0,
         currency: prev[0]?.currency ?? "HKD",
@@ -109,6 +128,15 @@ export function BatchExpenseEditor({
 
     for (let i = 0; i < selectedRows.length; i++) {
       const r = selectedRows[i];
+      if(!r.account_id || !accounts.some(a=>a.id===r.account_id)){
+        setError(`#${i+1}: ${lang==="en"?"Choose the account.":"请选择账单账户。"}`);return;
+      }
+      if(r.type==="transfer" && (!r.statement_direction || r.statement_direction==="unknown" || !r.statement_account_id)){
+        setError(`#${i+1}: ${lang==="en"?"Confirm the statement account and transfer direction.":"请确认所属账户与转账方向。"}`);return;
+      }
+      if(r.type==="transfer" && existingTransferMatches(r,history).length && !r.duplicateAcknowledged){
+        setError(`#${i+1}: ${lang==="en"?"Possible duplicate transfer. Review before saving.":"疑似重复转账，请核对后再保存。"}`);return;
+      }
       if (r.type==="transfer" && (!r.account_id || !r.to_account_id || r.account_id===r.to_account_id)) {setError(lang==="en"?"Choose two different transfer accounts.":"请选择两个不同的转账账户。");return;}
       if (!r.merchant_name.trim()) {
         setError(`#${i + 1}: ${t.form.requiredMerchant}`);
@@ -154,16 +182,6 @@ export function BatchExpenseEditor({
             {t.scan.batchSelected
               .replace("{selected}", String(selectedRows.length))
               .replace("{total}", String(rows.length))}
-            {currencyTotals.length > 0 && (
-              <>
-                {" · "}
-                <span className="font-mono font-medium text-foreground">
-                  {currencyTotals
-                    .map(([c, amt]) => formatMoney(amt, c))
-                    .join(" + ")}
-                </span>
-              </>
-            )}
           </p>
         </div>
 
@@ -192,6 +210,20 @@ export function BatchExpenseEditor({
         </div>
       </div>
 
+      <div className="rounded-lg border border-border p-3 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm font-medium">{lang==="en"?"Statement account":"账单所属账户"}</p>
+          <Select value={statementId} onValueChange={changeStatementAccount} disabled={isSubmitting}>
+            <SelectTrigger className="w-48"><SelectValue placeholder={lang==="en"?"Choose account":"请选择账户"} /></SelectTrigger>
+            <SelectContent>{accounts.map(a=><SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
+          </Select>
+        </div>
+        <p className="text-xs text-muted-foreground">{lang==="en"?"Changing the account updates all rows. Confirm both sides of transfers.":"切换所属账户将统一调整账单，转账仍需确认双方账户。"}</p>
+        {totals.map(tot=><div key={tot.currency} className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+          {[[lang==="en"?"Expenses":"支出",tot.expense],[lang==="en"?"Income":"收入",tot.income],[lang==="en"?"Refunds":"退款",tot.refund],[lang==="en"?"Transfers in":"转入",tot.transferIn],[lang==="en"?"Transfers out":"转出",tot.transferOut],[lang==="en"?"Unresolved transfers":"待确认转账",tot.unresolvedTransfer],[lang==="en"?"Net cash flow":"实际收支结余",tot.net],[lang==="en"?"Statement-direction net":"账单方向净额",tot.accountNet]].map(([title,value])=><div key={String(title)} className="rounded-md bg-secondary/40 p-2"><p className="text-muted-foreground">{title}</p><p className="font-mono font-semibold">{formatMoney(Number(value),tot.currency)}</p></div>)}
+        </div>)}
+        <p className="text-xs text-muted-foreground">{lang==="en"?"Own-account transfers do not affect personal income or spending. Unknown transfers are excluded from directional totals.":"本人账户转账不计入收入和支出；未知方向转账暂不计入方向汇总。"}</p>
+      </div>
       {error && (
         <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
           {error}
@@ -256,19 +288,25 @@ export function BatchExpenseEditor({
             </div>
 
             <div className="flex flex-wrap gap-2 pl-7">
-              <Select value={row.type??"expense"} onValueChange={v=>updateRow(row._key,{type:v as TransactionType,category_id:v==="income"?INCOME_OTHER_ID:undefined})}>
+              <Select value={row.type??"expense"} onValueChange={v=>changeType(row,v as TransactionType)}>
                 <SelectTrigger className="h-8 w-28 text-xs"><SelectValue /></SelectTrigger>
                 <SelectContent>{[["expense","支出","Expense"],["income","收入","Income"],["refund","退款","Refund"],["transfer","转账","Transfer"]].map(([id,zh,en])=><SelectItem key={id} value={id}>{lang==="en"?en:zh}</SelectItem>)}</SelectContent>
               </Select>
-              <Select value={row.account_id??"acc-octopus"} onValueChange={v=>updateRow(row._key,{account_id:v})}>
-                <SelectTrigger className="h-8 w-36 text-xs"><SelectValue placeholder={lang==="en"?"Account":"账户"} /></SelectTrigger>
+              {row.type==="transfer" && <Select value={row.statement_direction??"unknown"} onValueChange={v=>changeDirection(row,v as StatementDirection)}>
+                <SelectTrigger className="h-8 w-32 text-xs"><SelectValue /></SelectTrigger>
+                <SelectContent><SelectItem value="unknown">{lang==="en"?"Direction?":"确认流向"}</SelectItem><SelectItem value="in">{lang==="en"?"Into statement":"转入账单账户"}</SelectItem><SelectItem value="out">{lang==="en"?"Out of statement":"转出账单账户"}</SelectItem></SelectContent>
+              </Select>}
+              <Select value={row.account_id??""} onValueChange={v=>accountChange(row,"account_id",v)}>
+                <SelectTrigger className="h-8 w-36 text-xs"><SelectValue placeholder={row.type==="transfer"?(lang==="en"?"From account":"转出账户"):(lang==="en"?"Account":"账户")} /></SelectTrigger>
                 <SelectContent>{accounts.map(a=><SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
               </Select>
-              {row.type==="transfer" && <Select value={row.to_account_id??""} onValueChange={v=>updateRow(row._key,{to_account_id:v})}>
+              {row.type==="transfer" && <Select value={row.to_account_id??""} onValueChange={v=>accountChange(row,"to_account_id",v)}>
                 <SelectTrigger className="h-8 w-36 text-xs"><SelectValue placeholder={lang==="en"?"To account":"转入账户"} /></SelectTrigger>
                 <SelectContent>{accounts.filter(a=>a.id!==row.account_id).map(a=><SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
               </Select>}
             </div>
+            {row.type==="transfer" && <p className="pl-7 text-xs text-muted-foreground">{lang==="en"?"From → To: ":"转出 → 转入："}{accounts.find(a=>a.id===row.account_id)?.name??(lang==="en"?"Unconfirmed":"待确认")} → {accounts.find(a=>a.id===row.to_account_id)?.name??(lang==="en"?"Unconfirmed":"待确认")}</p>}
+            {row.type==="transfer" && existingTransferMatches(row,history).length>0 && <label className="pl-7 flex gap-2 text-xs text-amber-700"><input type="checkbox" checked={!!row.duplicateAcknowledged} onChange={e=>updateRow(row._key,{duplicateAcknowledged:e.target.checked})}/>{lang==="en"?"Identical transfer already in ledger. Confirm this is a separate transaction or deselect it.":"账本已有相同转账。若确为另一笔，请勾选确认，否则取消选择。"}</label>}
             <div className="grid grid-cols-12 gap-1.5 pl-7">
               <Input
                 type="number"

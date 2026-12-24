@@ -3,10 +3,10 @@ import type { Currency, StatementTxn } from "@/lib/types/expense";
 
 export interface ParsedBillResult {
   source: "alipay" | "wechat" | "bank_csv";
-  rows: Omit<
+  rows: (Omit<
     StatementTxn,
     "id" | "ledger_id" | "account_id" | "import_batch_id" | "created_at"
-  >[];
+  > & { direction_uncertain?: boolean })[];
   skippedCount: number;
 }
 

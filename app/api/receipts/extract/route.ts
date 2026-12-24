@@ -13,7 +13,7 @@ import {
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
-export const PROMPT_VERSION = "v2.3";
+export const PROMPT_VERSION = "v2.4";
 
 const SYSTEM_PROMPT = `You are a fast, high-precision receipt and billing-statement extractor.
 The image may be EITHER:
@@ -23,6 +23,7 @@ The image may be EITHER:
 Rules:
 - Include income, expense, refund and own-account transfers. Set "type" to "income" for actual earnings, gifts or other receipts, "refund" for returned spending, "transfer" for explicit own-account transfers/top-ups, and "expense" for purchases.
 - Do not infer ownership from a generic transfer. If direction or type is uncertain, add "type" to uncertain_fields and leave confidence low; user checks it. Use positive amounts. For income set income_category to salary, bonus, freelance, scholarship, allowance, gift, investment or other.
+- Independently preserve the original signed direction relative to the account shown on the screenshot: statement_direction "in" for plus/credit received, "out" for minus/debit paid, "unknown" if unclear. Detect statement_account from the document itself: octopus, alipay, wechat, bank, credit, cash, unknown. Use the same account hint for each row on a single account statement. Never infer the other account from a generic transfer. On Octopus transaction history a green +1000 "八達通轉賬" is IN to Octopus (transfer, not income); a negative transfer is OUT. Do not reverse directions. If account or sign is unclear mark the field uncertain.
 - Legacy is_refund is true only for refunds.
 - For multi-transaction statement lists, keep "items": [] (do not duplicate merchant name into items).
 - For a single itemized receipt, extract line items cleanly AND include optional numeric "subtotal", "discount", "service_charge", "tax", "tip" if shown on the receipt so totals can be audited.
@@ -31,7 +32,7 @@ Rules:
 - Set "is_warranty": true and "warranty_months": 12 ONLY for electronics, appliances, or durable goods.
 - If any field (like a cut-off date) is missing/unclear, leave it empty and add the field name to uncertain_fields.
 - Return ONLY compact valid JSON with no markdown:
-{"expenses":[{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"subtotal":0,"discount":0,"service_charge":0,"tax":0,"tip":0,"currency":"HKD","category":"other","items":[{"name":"","quantity":1,"unit_price":0,"total_price":0}],"type":"expense","income_category":"other","is_refund":false,"is_warranty":false,"warranty_months":0,"confidence":"high","uncertain_fields":[]}]}`;
+{"expenses":[{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"subtotal":0,"discount":0,"service_charge":0,"tax":0,"tip":0,"currency":"HKD","category":"other","items":[{"name":"","quantity":1,"unit_price":0,"total_price":0}],"type":"expense","income_category":"other","statement_account":"unknown","statement_direction":"unknown","is_refund":false,"is_warranty":false,"warranty_months":0,"confidence":"high","uncertain_fields":[]}]}`;
 
 export async function POST(request: Request) {
   try {

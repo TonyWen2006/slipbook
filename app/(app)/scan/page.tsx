@@ -35,6 +35,7 @@ import {
   BatchExpenseEditor,
   type BatchRow,
 } from "@/components/expenses/BatchExpenseEditor";
+import { resolveStatementAccount, applyStatementAccount } from "@/lib/statement-flow";
 import { extractedType, incomeCategoryId } from "@/lib/income";
 import { QuickVoiceLog } from "@/components/scan/QuickVoiceLog";
 import {
@@ -68,7 +69,7 @@ import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
 type ScanStage = "idle" | "processing" | "review" | "saved";
-const CLIENT_PROMPT_VERSION = "v2.3";
+const CLIENT_PROMPT_VERSION = "v2.4";
 
 function ScanPageContent() {
   const { t, lang } = useI18n();
@@ -126,7 +127,8 @@ function ScanPageContent() {
 
   const populateExtractedList = useCallback(
     async (list: ReceiptExtractionResult[], img: CompressedImage, hash: string | null, dHash: string | null) => {
-      const rules = await db.rules.toArray();
+      const [rules,accounts,history] = await Promise.all([db.rules.toArray(),db.accounts.toArray(),db.expenses.filter(e=>!e.is_deleted && e.status==="confirmed" && e.type==="transfer" && (e.ledger_id??"local-default")===activeLedgerId && (e.user_id===userId||e.user_id==="local")).toArray()]);
+      const statementId=resolveStatementAccount(list,accounts);
 
       if (list.length > 1) {
         setBatchRows(
@@ -140,7 +142,7 @@ function ScanPageContent() {
               },
               rules
             );
-            return {
+            return applyStatementAccount({
               _key: crypto.randomUUID(),
               selected: true,
               type: extractedType(item),
@@ -151,14 +153,16 @@ function ScanPageContent() {
               currency: item.currency,
               category: ruled.category,
               subcategory_id: ruled.subcategory_id,
-              account_id: ruled.account_id || "acc-octopus",
+              account_id: ruled.account_id,
+              statement_direction: item.statement_direction??"unknown",
+              statement_account_id: statementId,
               items: item.items,
               notes: "",
               tags: ruled.tags,
               is_warranty: Boolean(item.is_warranty),
               warranty_months: item.warranty_months || 0,
               uncertainFields: item.uncertain_fields ?? [],
-            };
+            },statementId,history,accounts);
           })
         );
         setFormKey((k) => k + 1);
@@ -210,10 +214,17 @@ function ScanPageContent() {
             ])
           );
 
+          const transfer = extractedType(single)==="transfer";
+          const accountPatch=statementId||transfer ? applyStatementAccount({
+            type:extractedType(single),merchant_name:single.merchant_name,currency:single.currency,
+            total_amount:single.total_amount,transaction_date:single.date||getTodayISO(),
+            statement_direction:single.statement_direction??"unknown",
+          },statementId,history,accounts) : {account_id:ruled.account_id||"acc-octopus",to_account_id:null};
           const nextInitial: Partial<ExpenseFormValues> = {
             type: extractedType(single),
             category_id: extractedType(single)==="income" ? incomeCategoryId(single.income_category) : undefined,
-            account_id: ruled.account_id || "acc-octopus",
+            account_id: accountPatch.account_id,
+            to_account_id: accountPatch.to_account_id,
             merchant_name: single.merchant_name,
             transaction_date: single.date || getTodayISO(),
             total_amount: single.total_amount,
@@ -236,7 +247,7 @@ function ScanPageContent() {
           setUncertainFields(single.uncertain_fields ?? []);
 
           // Smart Routing (Option A): Low confidence or math mismatch -> auto-stash in /inbox Review Queue
-          if (needsInboxReview) {
+          if (needsInboxReview && !transfer) {
             const baseAmt = convertAmount(
               single.total_amount,
               single.currency || primaryCurrency,
@@ -248,7 +259,7 @@ function ScanPageContent() {
                 ledger_id: activeLedgerId,
                 type: extractedType(single),
             category_id: extractedType(single)==="income" ? incomeCategoryId(single.income_category) : undefined,
-                account_id: ruled.account_id || "acc-octopus",
+                account_id: nextInitial.account_id || "acc-octopus",
                 merchant_name: single.merchant_name || (lang === "en" ? "Unverified Receipt" : "待核对小票"),
                 transaction_date: single.date || getTodayISO(),
                 total_amount: single.total_amount,
@@ -291,7 +302,7 @@ function ScanPageContent() {
           } else {
             setAutoDraftId(null);
             setRoutedToInboxReason(null);
-            setQuickConfirmMode(extractedType(single)==="expense");
+            setQuickConfirmMode(extractedType(single)==="expense" && !needsInboxReview);
             setShowFullForm(extractedType(single)!=="expense");
           }
         }

@@ -79,7 +79,7 @@ export const zh = {
     savedBatchSuccess: "已批量保存 {count} 笔账单！",
     scanAnother: "继续记一笔",
     viewExpenses: "查看账单",
-    batchTitle: "共识别出 {count} 笔支出",
+    batchTitle: "共识别出 {count} 笔账单",
     batchSelected: "已选 {selected} / {total} 笔",
     batchToggleAll: "全选/取消",
     batchAddRow: "新增一笔",

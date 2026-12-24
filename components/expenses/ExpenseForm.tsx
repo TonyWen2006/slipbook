@@ -93,10 +93,10 @@ export function ExpenseForm({
     initialValues?.type ?? "expense"
   );
   const [accountId, setAccountId] = useState<string>(
-    initialValues?.account_id ?? "acc-octopus"
+    initialValues?.account_id ?? (initialValues?.type==="transfer"?"":"acc-octopus")
   );
   const [toAccountId, setToAccountId] = useState<string>(
-    initialValues?.to_account_id ?? "acc-bank"
+    initialValues?.to_account_id ?? ""
   );
   const [merchantName, setMerchantName] = useState(
     initialValues?.merchant_name ?? ""
@@ -321,7 +321,7 @@ export function ExpenseForm({
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => { setTxType(opt.id); if (opt.id !== "expense") setShowAdvanced(true); }}
+                onClick={() => { setTxType(opt.id); if (opt.id !== "expense") setShowAdvanced(true); if(opt.id==="transfer" && txType!=="transfer") {setAccountId("");setToAccountId("");} }}
                 className={cn(
                   "rounded-md py-1.5 text-xs font-medium transition-colors",
                   txType === opt.id
@@ -472,7 +472,7 @@ export function ExpenseForm({
               </Label>
               <Select value={accountId} onValueChange={setAccountId} disabled={isSubmitting}>
                 <SelectTrigger className="w-full">
-                  <SelectValue />
+                  <SelectValue placeholder={lang==="en"?"Choose account":"选择账户"} />
                 </SelectTrigger>
                 <SelectContent>
                   {accounts.map((acc) => (
@@ -507,7 +507,7 @@ export function ExpenseForm({
               <Label>{lang === "en" ? "To Account" : "转入账户"}</Label>
               <Select value={toAccountId} onValueChange={setToAccountId} disabled={isSubmitting}>
                 <SelectTrigger className="w-full">
-                  <SelectValue />
+                  <SelectValue placeholder={lang==="en"?"Choose account":"选择账户"} />
                 </SelectTrigger>
                 <SelectContent>
                   {accounts.map((acc) => (

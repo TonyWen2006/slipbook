@@ -248,6 +248,8 @@ export const ReceiptExtractionSchema = z.object({
   category: z.enum(EXPENSE_CATEGORIES).catch("other").default("other"),
   items: z.array(ExpenseItemSchema).default([]),
   type: z.enum(["expense","income","refund","transfer"]).optional(),
+  statement_account: z.enum(["octopus","alipay","wechat","bank","credit","cash","unknown"]).optional(),
+  statement_direction: z.enum(["in","out","unknown"]).optional(),
   income_category: z.enum(["salary","bonus","freelance","scholarship","allowance","gift","investment","other"]).optional(),
   is_refund: z.boolean().catch(false).default(false),
   is_warranty: z.boolean().catch(false).default(false),

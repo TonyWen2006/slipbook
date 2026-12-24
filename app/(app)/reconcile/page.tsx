@@ -236,7 +236,8 @@ export default function ReconcilePage() {
             merchant: r.merchant_name || "PDF Statement Item",
             amount: r.total_amount,
             currency: r.currency || primaryCurrency,
-            direction: (["income","refund"].includes(extractedType(r)) ? "in" : "out") as "out" | "in",
+            direction: (r.statement_direction==="in"||r.statement_direction==="out"?r.statement_direction:["income","refund"].includes(extractedType(r)) ? "in" : "out") as "out" | "in",
+            direction_uncertain: extractedType(r)==="transfer" && r.statement_direction!=="in" && r.statement_direction!=="out",
             suggested_type: extractedType(r),
             source: "bank_csv" as const,
             external_id: `pdf-${file.name}-${r.date || "na"}-${r.total_amount}-${i}`,
@@ -277,6 +278,7 @@ export default function ReconcilePage() {
   ) => {
     if (!parsedPreview || parsedPreview.rows.length === 0) return;
 
+    if (parsedPreview.rows.some(r=>r.direction_uncertain)) { setImportNotice(lang==="en"?"Confirm the direction of every transfer first.":"\u8bf7\u5148\u786e\u8ba4\u6bcf\u4e00\u7b14\u8f6c\u8d26\u7684\u65b9\u5411\u3002"); return; }
     const batchId = crypto.randomUUID();
     const now = new Date().toISOString();
 
@@ -295,7 +297,7 @@ export default function ReconcilePage() {
       return;
     }
 
-    const txnsToInsert: StatementTxn[] = freshRows.map((r) => ({
+    const txnsToInsert: StatementTxn[] = freshRows.map(({direction_uncertain: _uncertain, ...r}) => ({
       ...r,
       suggested_type:r.suggested_type??suggestStatementType(r.direction,r.merchant+" "+(r.raw_note??"")),
       id: crypto.randomUUID(),
@@ -784,8 +786,9 @@ export default function ReconcilePage() {
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
-                      <span className="font-mono font-medium shrink-0">{r.direction==="in"?"+":"−"}{formatMoney(r.amount,r.currency)}</span>
-                      <Select value={r.suggested_type??suggestStatementType(r.direction,r.merchant)} onValueChange={v=>setParsedPreview(prev=>prev?{...prev,rows:prev.rows.map((row,i)=>i===index?{...row,suggested_type:v as TransactionType}:row)}:null)}>
+                      <span className="font-mono font-medium shrink-0">{r.direction_uncertain?"?":r.direction==="in"?"+":"-"}{formatMoney(r.amount,r.currency)}</span>
+                      {r.suggested_type==="transfer" && <Select value={r.direction_uncertain?"unknown":r.direction} onValueChange={v=>setParsedPreview(prev=>prev?{...prev,rows:prev.rows.map((row,i)=>i===index?{...row,direction:v as "in"|"out",direction_uncertain:false}:row)}:null)}><SelectTrigger className="w-24 h-8 text-xs"><SelectValue placeholder={lang==="en"?"Direction?":"\u786e\u8ba4\u65b9\u5411"} /></SelectTrigger><SelectContent><SelectItem value="in">{lang==="en"?"Incoming":"\u8f6c\u5165"}</SelectItem><SelectItem value="out">{lang==="en"?"Outgoing":"\u8f6c\u51fa"}</SelectItem></SelectContent></Select>}
+                      <Select value={r.suggested_type??suggestStatementType(r.direction,r.merchant)} onValueChange={v=>setParsedPreview(prev=>prev?{...prev,rows:prev.rows.map((row,i)=>i===index?{...row,suggested_type:v as TransactionType,direction_uncertain:v==="transfer"?row.direction_uncertain:false}:row)}:null)}>
                         <SelectTrigger className="w-24 h-8 text-xs"><SelectValue /></SelectTrigger>
                         <SelectContent>{(r.direction==="in"?[["income","收入","Income"],["refund","退款","Refund"],["transfer","转账","Transfer"]]:[["expense","支出","Expense"],["transfer","转账","Transfer"]]).map(([id,zh,en])=><SelectItem key={id} value={id}>{lang==="en"?en:zh}</SelectItem>)}</SelectContent>
                       </Select>

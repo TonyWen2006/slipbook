@@ -9,6 +9,7 @@ import {
 } from "@/lib/db/sync-mapper";
 import { fetchAiEndpoint } from "@/lib/api-client";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
+import { resolveStatementAccount, resolveTransferAccounts } from "@/lib/statement-flow";
 import { extractedType, incomeCategoryId } from "@/lib/income";
 import type { Expense, ReceiptExtractionResult } from "@/lib/types/expense";
 import { getTodayISO } from "@/lib/types/expense";
@@ -85,6 +86,8 @@ export async function processOfflineExtractions(userId = "local", ledgerId = "lo
       const list: ReceiptExtractionResult[] = json.data?.expenses ?? [];
       if (list.length === 0) continue;
 
+      const accounts=await db.accounts.toArray();
+      const statementId=resolveStatementAccount(list,accounts);
       const cached = getCachedExchangeRates();
       const now = new Date().toISOString();
       // The original receipt remains shared by all extracted rows. Recheck inside
@@ -96,6 +99,7 @@ export async function processOfflineExtractions(userId = "local", ledgerId = "lo
           ...current,
           id: index === 0 ? current.id : crypto.randomUUID(),
           type: extractedType(item),
+          ...(extractedType(item)==="transfer"?resolveTransferAccounts(statementId,item.statement_direction??"unknown"):(statementId?{account_id:statementId}:{})),
           merchant_name: item.merchant_name || current.merchant_name,
           transaction_date: item.date || current.transaction_date || getTodayISO(),
           total_amount: item.total_amount,

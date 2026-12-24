@@ -81,7 +81,7 @@ export const en: Dictionary = {
     savedBatchSuccess: "Saved {count} expenses!",
     scanAnother: "Scan Another",
     viewExpenses: "View Expenses",
-    batchTitle: "Found {count} expenses",
+    batchTitle: "Found {count} transactions",
     batchSelected: "{selected} / {total} selected",
     batchToggleAll: "Toggle All",
     batchAddRow: "Add Row",
