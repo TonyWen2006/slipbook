@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useState, Suspense } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
+import { safeAuthNext } from "@/lib/auth-navigation";
 import { Loader2, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -18,18 +19,19 @@ import { SlipbookLogo } from "@/components/brand/SlipbookLogo";
 import { useI18n } from "@/lib/i18n";
 
 function LoginFormContent() {
-  const router = useRouter();
   const searchParams = useSearchParams();
-  const nextPath = searchParams.get("next") || "/dashboard";
+  const nextPath = safeAuthNext(searchParams.get("next"));
   const { t, toggleLang } = useI18n();
 
   const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(
-    searchParams.get("error") ? "Authentication failed. Please try again." : null
+  const [error, setError] = useState<string | null>(null);
+  const [callbackNotice, setCallbackNotice] = useState(
+    searchParams.get("notice") === "confirmation_retry" || Boolean(searchParams.get("error"))
   );
+  const [canResend, setCanResend] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
   const configured = isSupabaseConfigured();
@@ -41,6 +43,8 @@ function LoginFormContent() {
     setLoading(true);
     setError(null);
     setMessage(null);
+    setCallbackNotice(false);
+    setCanResend(false);
 
     try {
       const supabase = createClient();
@@ -50,10 +54,9 @@ function LoginFormContent() {
           password,
         });
         if (signInError) throw signInError;
-        router.push(nextPath.startsWith("/") ? nextPath : "/dashboard");
-        router.refresh();
+        window.location.assign(nextPath);
       } else {
-        const { error: signUpError } = await supabase.auth.signUp({
+        const { data, error: signUpError } = await supabase.auth.signUp({
           email,
           password,
           options: {
@@ -61,10 +64,43 @@ function LoginFormContent() {
           },
         });
         if (signUpError) throw signUpError;
+        if (data.session) {
+          window.location.assign(nextPath);
+          return;
+        }
         setMessage(t.auth.checkEmail);
+        setCanResend(true);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Authentication error");
+      const code = typeof err === "object" && err && "code" in err ? err.code : undefined;
+      if (code === "email_not_confirmed") {
+        setCanResend(true);
+        setError(t.auth.emailNotConfirmed);
+      } else if (code === "invalid_credentials") {
+        setError(t.auth.invalidCredentials);
+      } else {
+        setError(err instanceof Error ? err.message : t.auth.authError);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const resendConfirmation = async () => {
+    if (!configured || !email.trim() || loading) return;
+    setLoading(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const { error } = await createClient().auth.resend({
+        type: "signup",
+        email: email.trim(),
+        options: { emailRedirectTo: `${window.location.origin}/auth/callback` },
+      });
+      if (error) throw error;
+      setMessage(t.auth.checkEmail);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.auth.authError);
     } finally {
       setLoading(false);
     }
@@ -103,6 +139,11 @@ function LoginFormContent() {
             <CardDescription>{t.auth.subtitle}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
+            {callbackNotice && (
+              <div role="status" className="rounded-md border border-border bg-secondary px-3 py-2 text-xs text-foreground leading-relaxed">
+                {t.auth.confirmationRetry}
+              </div>
+            )}
             {error && (
               <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
                 {error}
@@ -154,6 +195,11 @@ function LoginFormContent() {
               </Button>
             </form>
 
+            {canResend && (
+              <Button type="button" variant="outline" className="w-full" disabled={loading || !email.trim()} onClick={resendConfirmation}>
+                {t.auth.resendEmail}
+              </Button>
+            )}
             <div className="text-center pt-1">
               <button
                 type="button"
@@ -161,6 +207,8 @@ function LoginFormContent() {
                   setMode(mode === "signin" ? "signup" : "signin");
                   setError(null);
                   setMessage(null);
+                  setCallbackNotice(false);
+                  setCanResend(false);
                 }}
                 className="text-xs text-muted-foreground hover:text-foreground underline-offset-4 hover:underline"
               >

@@ -34,6 +34,11 @@ export const en: Dictionary = {
     switchToSignUp: "No account yet? Sign up",
     switchToSignIn: "Already have an account? Sign in",
     checkEmail: "Account created! Check your email to verify, or sign in.",
+    confirmationRetry: "The email link could not start a session in this browser. If you have confirmed your email, sign in below with your registered email and password. If your email is not confirmed, resend the verification email.",
+    emailNotConfirmed: "Your email has not been verified. Please check your inbox or resend the verification email.",
+    invalidCredentials: "Email or password is incorrect. Check that you are using your Beta account.",
+    resendEmail: "Resend verification email",
+    authError: "Authentication could not be completed. Please try again.",
     setupTitle: "Supabase Configuration Required",
     setupDesc:
       "Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to .env.local, run supabase/schema.sql in Supabase SQL Editor, then restart the server.",

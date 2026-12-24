@@ -32,6 +32,11 @@ export const zh = {
     switchToSignUp: "还没有账号？立即注册",
     switchToSignIn: "已有账号？返回登录",
     checkEmail: "注册成功！请前往邮箱点击验证链接，或直接登录。",
+    confirmationRetry: "此浏览器未能通过邮件链接建立登录会话。如果已确认邮箱，请直接使用注册的邮箱和密码登录；如果仍未验证，可以重新发送验证邮件。",
+    emailNotConfirmed: "邮箱尚未验证，请检查邮件或重新发送验证邮件。",
+    invalidCredentials: "邮箱或密码不正确，请确认使用的是 Beta 测试版账号。",
+    resendEmail: "重新发送验证邮件",
+    authError: "暂时无法完成身份验证，请重试。",
     setupTitle: "需要配置 Supabase 环境变量",
     setupDesc:
       "请在 .env.local 中填写 NEXT_PUBLIC_SUPABASE_URL 和 NEXT_PUBLIC_SUPABASE_ANON_KEY，并在 Supabase SQL Editor 中执行 supabase/schema.sql，然后重启服务。",
