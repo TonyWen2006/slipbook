@@ -11,8 +11,13 @@ The existing personal, local-first ledger remains the product. Small invite-by-s
 - Basic HTTP headers, no new anti-bot or access controls. No schema or secret changes.
 - Acceptance: lint, TypeScript, unit/regression tests, production build, preview deployment. Live provider and account-specific flows require separate smoke tests.
 
-## P2.2 — statement import (planned)
-PDF text-first with explicit page coverage and vision fallback; CSV/XLSX/OFX/QIF detection, date and currency normalization, direction and source-account validation, duplicate detection, review before write. No silently skipped pages or fabricated amounts/dates. Regression fixtures per format.
+## P2.2 — statement import
+- Use explicit source-account and date-order selection (HK day-first / US month-first). CSV/TSV supports UTF-8, GBK and UTF-16 BOM, signed and split debit/credit columns, supported currencies, strict calendar dates, skipped-row details and direction review.
+- Local OFX/QFX (bank or credit statement) and QIF (Bank, Cash, CCard). Single account per file; QIF date order is selected by the user. XLSX uses existing JSZip and browser XML parsing for one account worksheet, including date serials; formula cells, legacy XLS and multi-sheet files require conversion/splitting. No new dependencies.
+- PDF statement import reads all pages (up to 20 per file), tries strictly signed 3-column text tables locally, otherwise processes one page at a time with vision. A failed page blocks partial import; explicitly empty pages are shown in coverage. Dense or unreadable pages may need CSV or splitting. Multi-page receipts are not treated as a single scan image: the scan page routes statement files to reconciliation; split receipt PDFs at actual receipt boundaries.
+- Account-scoped idempotency, repeated equal-value rows preserved with occurrence IDs; legacy synthetic IDs matched conservatively. Preview confirmation and fresh DB duplicate check within the same transaction; transfers remain pending until both accounts are confirmed. Overlapping exports without provider IDs and visually similar OCR rows still require review.
+- File cap: 20 MB; PDF cap: 20 pages, split larger files. No partial PDF import. User should reconcile row counts and totals against the original; OCR cannot prove every visible transaction was recognized.
+- Added 9 regression tests for local CSV/date/amount/dedup, OFX, QIF and PDF aggregation/uncertainty. XLSX browser-specific XML parser and actual PDF vision runs require real-file smoke tests. CI now includes Beta branch and Node 24 (pdfjs requires modern Node).
 
 ## P2.3 — optional cloud sync (planned)
 Local-first ledger, account/settings metadata, images, statements, reconciliation and reports. Account/ledger isolation, batch operations, offline queue, idempotent retries, conflict policy and deletion handling. Test two devices and interrupted sync with synthetic records.

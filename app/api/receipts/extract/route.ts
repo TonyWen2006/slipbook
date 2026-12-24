@@ -20,7 +20,7 @@ export const PROMPT_VERSION = "v2.5";
 const SYSTEM_PROMPT = `You are a fast, high-precision receipt and billing-statement extractor.
 The image may be EITHER:
 1) A single paper/digital receipt (extract 1 expense with its line items), OR
-2) A multi-transaction list / statement screenshot (e.g. Octopus 八達通, Alipay, WeChat Pay, Apple Pay, Bank statement — extract up to 30 transaction rows).
+2) A multi-transaction list / statement screenshot (e.g. Octopus 八達通, Alipay, WeChat Pay, Apple Pay, Bank statement — extract all visible transaction rows).
 
 Rules:
 - Include income, expense, refund and own-account transfers. Set "type" to "income" for actual earnings, gifts or other receipts, "refund" for returned spending, "transfer" for explicit own-account transfers/top-ups, and "expense" for purchases.
@@ -55,6 +55,7 @@ export async function POST(request: Request) {
     }
 
     const body = await readRequestJson(request);
+    const statementPage = body.statementPage === true;
     const imageBase64 =
       typeof body?.imageBase64 === "string" ? body.imageBase64 : "";
 
@@ -77,7 +78,7 @@ export async function POST(request: Request) {
       temperature: 0,
       max_tokens: 4096,
       messages: [
-        { role: "system", content: SYSTEM_PROMPT },
+        { role: "system", content: SYSTEM_PROMPT + (statementPage ? "\nThis is ONE page of an account statement. Return every actual transaction row, including repeated rows; never include balances, statement totals, or headers as transactions. If and only if the page contains no transactions, return {\"expenses\":[],\"no_transactions\":true}. If the page is unreadable, never claim no_transactions. If all rows cannot fit in the output, return {\"incomplete\":true,\"expenses\":[]} rather than returning a partial list." : "") },
         {
           role: "user",
           content: [
@@ -102,6 +103,7 @@ export async function POST(request: Request) {
     // Never repair a truncated statement by silently discarding rows.
     const rawParsed = parseModelJson(rawContent);
 
+    if(statementPage && rawParsed && typeof rawParsed==="object" && "incomplete" in rawParsed && rawParsed.incomplete===true) return NextResponse.json({success:false,error:"Page contains too many transactions. Use CSV or split the page."},{status:422});
     let extractedList: ReceiptExtractionResult[] = [];
     if (Array.isArray(rawParsed)) {
       const batch = BatchReceiptExtractionSchema.safeParse({
@@ -121,7 +123,8 @@ export async function POST(request: Request) {
       if (single.success) extractedList = [single.data];
     }
 
-    if (extractedList.length === 0) {
+    const noTransactions = statementPage && rawParsed && typeof rawParsed === "object" && "no_transactions" in rawParsed && rawParsed.no_transactions === true && "expenses" in rawParsed && Array.isArray(rawParsed.expenses) && rawParsed.expenses.length === 0;
+    if (extractedList.length === 0 && !noTransactions) {
       return NextResponse.json(
         {
           success: false,
@@ -136,6 +139,7 @@ export async function POST(request: Request) {
       promptVersion: PROMPT_VERSION,
       data: {
         expenses: extractedList.map(normalizeExtraction),
+        ...(noTransactions ? {noTransactions:true} : {}),
       },
     });
   } catch (error) {

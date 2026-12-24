@@ -494,7 +494,7 @@ function ScanPageContent() {
       try {
         let targetFile = file;
         if (pdf) {
-          const rendered = await renderPdfToImageFile(file, { maxPages: 2 });
+          const rendered = await renderPdfToImageFile(file, { maxPages: 1 });
           targetFile = rendered.file;
           setPdfNotice(
             lang === "en"
@@ -1002,7 +1002,7 @@ function ScanPageContent() {
 
           {extractError && (
             <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-              {extractError}
+              {extractError.startsWith("Multi-page PDF:") ? <><p>{lang==="en"?"Use Statement Import to process every page of a multi-page statement. For receipts, split the PDF into individual receipts.":"多页流水账单请前往月结对账，以逐页处理。多页小票请按独立小票拆分。"}</p><Link href="/reconcile" className="underline">{lang==="en"?"Open Statement Import":"前往账单导入"}</Link></> : extractError}
             </div>
           )}
 

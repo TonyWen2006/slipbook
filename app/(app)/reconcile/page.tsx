@@ -3,7 +3,7 @@
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
-import { extractedType, incomeCategoryId, suggestIncomeKey, suggestStatementType } from "@/lib/income";
+import { incomeCategoryId, suggestIncomeKey, suggestStatementType } from "@/lib/income";
 import { ExpenseForm, type ExpenseFormValues } from "@/components/expenses/ExpenseForm";
 import { ReceiptAttachment } from "@/components/expenses/ReceiptAttachment";
 import { receiptAttachmentTargets } from "@/lib/receipt-evidence";
@@ -44,13 +44,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
-  decodeBillBuffer,
-  parseBillCsv,
+  filterFreshStatementRows,
+  type DateOrder,
   type ParsedBillResult,
 } from "@/lib/bill-importer";
-import { fetchAiEndpoint } from "@/lib/api-client";
-import { compressReceiptImage } from "@/lib/image-compression";
-import { isPdfFile, renderPdfToImageFile } from "@/lib/pdf-to-image";
+import { parseStatementFile } from "@/lib/statement-formats";
+import { importPdfStatement } from "@/lib/pdf-statement";
+import { isPdfFile } from "@/lib/pdf-to-image";
 import {
   buildMonthlyClosureRecord,
   computeMonthlyCloseSummary,
@@ -61,8 +61,6 @@ import { db, localCreateExpense, localDeleteExpense, localUpdateExpense } from "
 import { convertAmount } from "@/lib/exchange-rates";
 import {
   formatMoney,
-  getTodayISO,
-  type ReceiptExtractionResult,
   type StatementTxn,
   type TransactionType,
 } from "@/lib/types/expense";
@@ -92,7 +90,7 @@ export default function ReconcilePage() {
   const [selectedMonth, setSelectedMonth] = useState(defaultMonth);
 
   const accounts =
-    useLiveQuery(() => db.accounts.filter((a) => !a.archived).toArray(), []) ?? EMPTY_QUERY_ROWS;
+    useLiveQuery(() => db.accounts.filter((a) => !a.archived && a.ledger_id===activeLedgerId).toArray(), [activeLedgerId]) ?? EMPTY_QUERY_ROWS;
   const expenses =
     useLiveQuery(
       () =>
@@ -125,6 +123,11 @@ export default function ReconcilePage() {
     null
   );
   const [parsingPdf, setParsingPdf] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [coverageReviewed,setCoverageReviewed]=useState(false);
+  const [previewLedger, setPreviewLedger] = useState<string|null>(null);
+  const [dateOrder,setDateOrder]=useState<DateOrder>("dmy");
+  const [importProgress,setImportProgress]=useState("");
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [lastBatchId, setLastBatchId] = useState<string | null>(null);
   const [exportingZip, setExportingZip] = useState(false);
@@ -205,99 +208,44 @@ export default function ReconcilePage() {
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file) return;
+    if (!file || parsingPdf || importing) return;
     setImportNotice(null);
-
-    if (isPdfFile(file)) {
-      setParsingPdf(true);
-      try {
-        const rendered = await renderPdfToImageFile(file, { maxPages: 3 });
-        const compressed = await compressReceiptImage(rendered.file, {
-          maxWidth: 1280,
-          maxHeight: 2400,
-          quality: 0.8,
-        });
-        const res = await fetchAiEndpoint("/api/receipts/extract", {
-          imageBase64: compressed.dataUrl,
-          locale: lang,
-        });
-        const json = await res.json();
-        if (!res.ok || !json.success) {
-          throw new Error(
-            lang === "en"
-              ? "Could not extract transactions from this PDF. Try a clearer eStatement or CSV."
-              : "未能从该 PDF 中提取出交易流水，请换一份更清晰的电子账单或使用 CSV。"
-          );
-        }
-        const extracted: ReceiptExtractionResult[] = json.data?.expenses ?? [];
-        const rows = extracted
-          .filter((r) => r.total_amount > 0)
-          .map((r, i) => ({
-            txn_time: r.date || getTodayISO(),
-            merchant: r.merchant_name || "PDF Statement Item",
-            amount: r.total_amount,
-            currency: r.currency || primaryCurrency,
-            direction: (r.statement_direction==="in"||r.statement_direction==="out"?r.statement_direction:["income","refund"].includes(extractedType(r)) ? "in" : "out") as "out" | "in",
-            direction_uncertain: extractedType(r)==="transfer" && r.statement_direction!=="in" && r.statement_direction!=="out",
-            suggested_type: extractedType(r),
-            source: "bank_csv" as const,
-            external_id: `pdf-${file.name}-${r.date || "na"}-${r.total_amount}-${i}`,
-            match_status: "unmatched" as const,
-            raw_note: `PDF (${rendered.renderedPages}p)`,
-          }));
-        setParsedPreview({
-          source: "bank_csv",
-          rows,
-          skippedCount: Math.max(0, extracted.length - rows.length),
-        });
-        setTargetAccountId("acc-bank");
-      } catch (err) {
-        setImportNotice(
-          err instanceof Error
-            ? err.message
-            : lang === "en"
-              ? "PDF parse failed."
-              : "PDF 解析失败。"
-        );
-      } finally {
-        setParsingPdf(false);
-      }
-      return;
-    }
-
-    const buffer = await file.arrayBuffer();
-    const text = decodeBillBuffer(buffer);
-    const parsed = parseBillCsv(text, primaryCurrency);
-    setParsedPreview(parsed);
-
-    if (parsed.source === "alipay") setTargetAccountId("acc-alipay");
-    if (parsed.source === "wechat") setTargetAccountId("acc-wechat");
+    setParsedPreview(null);
+    setCoverageReviewed(false);
+    setParsingPdf(true);
+    setImportProgress("");
+    try {
+      const currency=accounts.find(a=>a.id===targetAccountId)?.currency??primaryCurrency;
+      const parsed = isPdfFile(file)
+        ? await importPdfStatement(file,currency,dateOrder,(done,total)=>setImportProgress(`${done}/${total}`))
+        : await parseStatementFile(file,currency,dateOrder);
+      if(!parsed.rows.length)throw new Error(lang==="en"?"No valid transactions. Check the date format and source file.":"没有有效流水，请检查文件格式及日期顺序。");
+      setParsedPreview(parsed);
+      setPreviewLedger(activeLedgerId);
+      if(parsed.source==="alipay"&&accounts.some(a=>a.id==="acc-alipay"))setTargetAccountId("acc-alipay");
+      if(parsed.source==="wechat"&&accounts.some(a=>a.id==="acc-wechat"))setTargetAccountId("acc-wechat");
+    } catch(err) {
+      setImportNotice(err instanceof Error?err.message:lang==="en"?"Import failed.":"导入失败。");
+    } finally {setParsingPdf(false);setImportProgress("");}
   };
 
   const handleConfirmImport = async (
     mode: "reconcile_pool" | "direct_expenses"
   ) => {
-    if (!parsedPreview || parsedPreview.rows.length === 0) return;
-
-    if (parsedPreview.rows.some(r=>r.direction_uncertain)) { setImportNotice(lang==="en"?"Confirm the direction of every transfer first.":"\u8bf7\u5148\u786e\u8ba4\u6bcf\u4e00\u7b14\u8f6c\u8d26\u7684\u65b9\u5411\u3002"); return; }
+    if (!parsedPreview || parsedPreview.rows.length === 0 || importing || parsingPdf) return;
+    if(previewLedger!==activeLedgerId){setParsedPreview(null);setImportNotice(lang==="en"?"Ledger changed; reselect the file.":"账本已切换，请重新选择文件。");return;}
+    if(!accounts.some(a=>a.id===targetAccountId)){setImportNotice(lang==="en"?"Select the statement account first.":"请先选择此账单所属账户。");return;}
+    if((parsedPreview.skippedCount>0||parsedPreview.coverage?.some(p=>p.rows===0))&&!coverageReviewed){setImportNotice(lang==="en"?"Review skipped rows and empty pages before importing.":"请先核对跳过行和无流水页面。");return;}
+    if (parsedPreview.rows.some(r=>r.direction_uncertain)) { setImportNotice(lang==="en"?"Confirm every uncertain transaction direction first.":"请先确认所有方向不明的流水。"); return; }
+    setImporting(true);
+    setImportNotice(null);
     const batchId = crypto.randomUUID();
     const now = new Date().toISOString();
-
-    const existingIds = new Set(statementTxns.map((t) => t.external_id));
-    const freshRows = parsedPreview.rows.filter(
-      (r) => !existingIds.has(r.external_id)
-    );
-
-    if (freshRows.length === 0) {
-      setImportNotice(
-        lang === "en"
-          ? "All rows in this file were already imported (0 duplicates added)."
-          : "该文件中的所有流水均已导入过，已自动去重跳过。"
-      );
-      setParsedPreview(null);
-      return;
-    }
-
+    try {
+    let freshRows:ParsedBillResult["rows"]=[];
+    await db.transaction("rw", db.statement_txns, db.expenses, db.sync_queue, async () => {
+    const existing=await db.statement_txns.filter(t=>t.ledger_id===activeLedgerId&&t.account_id===targetAccountId).toArray();
+    freshRows=filterFreshStatementRows(parsedPreview.rows,existing,targetAccountId);
     const txnsToInsert: StatementTxn[] = freshRows.map(({direction_uncertain, ...r}) => {
       if(direction_uncertain) throw new Error("Unconfirmed statement direction");
       return {
@@ -311,14 +259,14 @@ export default function ReconcilePage() {
       };
     });
 
-    await db.transaction("rw", db.statement_txns, db.expenses, db.sync_queue, async () => {
     await db.statement_txns.bulkPut(txnsToInsert);
 
     if (mode === "direct_expenses") {
+      const priorExpenses=await db.expenses.filter(e=>!e.is_deleted&&e.status==="confirmed"&&(e.ledger_id??"local-default")===activeLedgerId&&(e.user_id==="local"||e.user_id===userId)&&e.account_id===targetAccountId).toArray();
       for (const txn of txnsToInsert) {
         if (txn.suggested_type==="transfer") continue; // Require both accounts in separate review.
         const txType=txn.suggested_type??suggestStatementType(txn.direction,txn.merchant+" "+(txn.raw_note??""));
-        if (txn.direction==="in" && expenses.some(e=>!e.is_deleted && e.status==="confirmed" && e.account_id===txn.account_id && e.transaction_date===txn.txn_time && e.currency===txn.currency && e.total_amount===txn.amount && (e.type??"expense")===txType && e.merchant_name.trim().toLowerCase()===txn.merchant.trim().toLowerCase())) continue; // review potential duplicates
+        if (priorExpenses.some(e=>!e.is_deleted && e.status==="confirmed" && e.account_id===txn.account_id && e.transaction_date===txn.txn_time && e.currency===txn.currency && e.total_amount===txn.amount && (e.type??"expense")===txType && e.merchant_name.trim().toLowerCase()===txn.merchant.trim().toLowerCase())) continue; // review potential duplicates
         const applied = applyRules(
           {
             merchant_name: txn.merchant,
@@ -372,7 +320,7 @@ export default function ReconcilePage() {
 
     });
     if(cloudSyncEnabled && isOnline) void triggerSync();
-    setLastBatchId(batchId);
+    if(freshRows.length) setLastBatchId(batchId);
     markTaskDone("first_import");
     setParsedPreview(null);
     setImportNotice(
@@ -380,6 +328,8 @@ export default function ReconcilePage() {
         ? `Imported ${freshRows.length} rows (${parsedPreview.rows.length - freshRows.length} duplicates skipped).`
         : `成功导入 ${freshRows.length} 条流水（自动跳过 ${parsedPreview.rows.length - freshRows.length} 条重复记录）。`
     );
+    } catch(err){setImportNotice(err instanceof Error?err.message:"Import failed.");}
+    finally {setImporting(false);}
   };
 
   const handleUndoLastBatch = async () => {
@@ -678,13 +628,13 @@ export default function ReconcilePage() {
           </CardTitle>
           <CardDescription>
             {lang === "en"
-              ? "Supports Alipay/WeChat CSV (GBK/UTF-8) and bank PDF eStatements. Duplicate rows are skipped automatically."
+              ? "CSV / TSV / XLSX / OFX / QFX / QIF / PDF. Choose the source account and review all rows before importing."
               : "支持支付宝/微信 CSV（自动处理 GBK 乱码）以及香港银行 PDF 电子月结单，重复流水自动去重。"}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
-            <Select value={targetAccountId} onValueChange={setTargetAccountId}>
+            <Select value={targetAccountId} onValueChange={v=>{setTargetAccountId(v);setParsedPreview(null);}} disabled={parsingPdf||importing}>
               <SelectTrigger className="w-48">
                 <SelectValue />
               </SelectTrigger>
@@ -697,6 +647,10 @@ export default function ReconcilePage() {
               </SelectContent>
             </Select>
 
+            <Select value={dateOrder} onValueChange={v=>{setDateOrder(v as DateOrder);setParsedPreview(null);}} disabled={parsingPdf||importing}>
+              <SelectTrigger className="w-44"><SelectValue /></SelectTrigger>
+              <SelectContent><SelectItem value="dmy">DD/MM/YYYY (HK)</SelectItem><SelectItem value="mdy">MM/DD/YYYY (US)</SelectItem></SelectContent>
+            </Select>
             <label className="relative inline-flex cursor-pointer items-center gap-2 rounded-lg bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:opacity-90 overflow-hidden">
               {parsingPdf ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin pointer-events-none" />
@@ -709,15 +663,15 @@ export default function ReconcilePage() {
                     ? "Reading PDF eStatement..."
                     : "正在解析 PDF 账单..."
                   : lang === "en"
-                    ? "Choose CSV or PDF"
-                    : "选择 CSV 或 PDF 账单"}
+                    ? "Choose statement file"
+                    : "选择账单文件"}
               </span>
               <input
                 type="file"
-                accept=".csv,text/csv,text/plain,application/pdf"
+                accept=".csv,.tsv,.txt,.xlsx,.ofx,.qfx,.qif,.pdf,text/csv,text/plain,application/pdf"
                 onChange={handleFileUpload}
                 className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
-                disabled={parsingPdf}
+                disabled={parsingPdf||importing}
               />
             </label>
 
@@ -734,6 +688,7 @@ export default function ReconcilePage() {
             )}
           </div>
 
+          {importProgress && <p className="text-xs text-muted-foreground">{lang==="en"?"PDF pages processed":"已处理 PDF 页数"}: {importProgress}</p>}
           {importNotice && (
             <p className="rounded-lg bg-secondary px-3 py-2 text-xs font-medium">
               {importNotice}
@@ -745,7 +700,7 @@ export default function ReconcilePage() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="uppercase text-[10px]">
-                    {parsedPreview.source}
+                    {parsedPreview.format??parsedPreview.source}
                   </Badge>
                   <span className="text-sm font-medium">
                     {lang === "en"
@@ -757,6 +712,7 @@ export default function ReconcilePage() {
                   <Button
                     size="sm"
                     variant="outline"
+                    disabled={importing||parsingPdf}
                     onClick={() => void handleConfirmImport("reconcile_pool")}
                     className="h-8 text-xs"
                   >
@@ -766,6 +722,7 @@ export default function ReconcilePage() {
                   </Button>
                   <Button
                     size="sm"
+                    disabled={importing||parsingPdf}
                     onClick={() => void handleConfirmImport("direct_expenses")}
                     className="h-8 text-xs"
                   >
@@ -777,10 +734,14 @@ export default function ReconcilePage() {
               </div>
 
               <p className="text-xs text-muted-foreground">{lang==="en"?"Check each suggested type. Transfers remain pending until both accounts are confirmed.":"请核对每笔收支类型；本人账户转账将保留待确认，补全双方账户后入账。"}</p>
+              {parsedPreview.coverage && <div className="text-xs space-y-1"><p>{lang==="en"?"Review every page, including pages with zero rows:":"请核对每页结果（包括零流水页面）："} {parsedPreview.coverage.length}</p><p className="text-muted-foreground">{parsedPreview.coverage.map(p=>`${p.label}: ${p.rows} (${p.method})`).join(" · ")}</p></div>}
+              {parsedPreview.skippedRows?.length ? <details className="text-xs text-muted-foreground"><summary>{lang==="en"?"Skipped row details":"查看跳过行明细"}</summary><ul className="max-h-32 overflow-y-auto">{parsedPreview.skippedRows.map((r,i)=><li key={i}>{lang==="en"?"Row":"行"} {r.row}: {r.reason}</li>)}</ul></details>:null}
+              {parsedPreview.skippedCount>0 && <p className="text-xs text-amber-700 dark:text-amber-400">{lang==="en"?"Some input rows were skipped. Compare the preview with your source before confirming.":"部分输入行未导入，请与原文件核对后再确认。"}</p>}
+              {(parsedPreview.skippedCount>0||parsedPreview.coverage?.some(p=>p.rows===0))&&<label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={coverageReviewed} onChange={e=>setCoverageReviewed(e.target.checked)}/>{lang==="en"?"I reviewed skipped rows / zero-row pages against the source.":"已与原始账单核对跳过行及无流水页面。"}</label>}
               <div className="max-h-80 overflow-y-auto divide-y divide-border rounded-lg border border-border bg-card text-xs">
                 {parsedPreview.rows.map((r,index) => (
                   <div
-                    key={r.external_id}
+                    key={r.external_id+":"+index}
                     className="flex items-center justify-between px-3 py-2"
                   >
                     <div className="min-w-0">
@@ -791,8 +752,8 @@ export default function ReconcilePage() {
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="font-mono font-medium shrink-0">{r.direction_uncertain?"?":r.direction==="in"?"+":"-"}{formatMoney(r.amount,r.currency)}</span>
-                      {r.suggested_type==="transfer" && <Select value={r.direction_uncertain?"unknown":r.direction} onValueChange={v=>setParsedPreview(prev=>prev?{...prev,rows:prev.rows.map((row,i)=>i===index?{...row,direction:v as "in"|"out",direction_uncertain:false}:row)}:null)}><SelectTrigger className="w-24 h-8 text-xs"><SelectValue placeholder={lang==="en"?"Direction?":"\u786e\u8ba4\u65b9\u5411"} /></SelectTrigger><SelectContent><SelectItem value="in">{lang==="en"?"Incoming":"\u8f6c\u5165"}</SelectItem><SelectItem value="out">{lang==="en"?"Outgoing":"\u8f6c\u51fa"}</SelectItem></SelectContent></Select>}
-                      <Select value={r.suggested_type??suggestStatementType(r.direction,r.merchant)} onValueChange={v=>setParsedPreview(prev=>prev?{...prev,rows:prev.rows.map((row,i)=>i===index?{...row,suggested_type:v as TransactionType,direction_uncertain:v==="transfer"?row.direction_uncertain:false}:row)}:null)}>
+                      {<Select value={r.direction_uncertain?"unknown":r.direction} onValueChange={v=>setParsedPreview(prev=>prev?{...prev,rows:prev.rows.map((row,i)=>i===index?{...row,direction:v as "in"|"out",direction_uncertain:false,suggested_type:row.suggested_type==="transfer"?"transfer":suggestStatementType(v as "in"|"out",row.merchant+" "+(row.raw_note??""))}:row)}:null)}><SelectTrigger className="w-24 h-8 text-xs"><SelectValue placeholder={lang==="en"?"Direction?":"\u786e\u8ba4\u65b9\u5411"} /></SelectTrigger><SelectContent><SelectItem value="in">{lang==="en"?"Incoming":"\u8f6c\u5165"}</SelectItem><SelectItem value="out">{lang==="en"?"Outgoing":"\u8f6c\u51fa"}</SelectItem></SelectContent></Select>}
+                      <Select value={r.suggested_type??suggestStatementType(r.direction,r.merchant)} onValueChange={v=>setParsedPreview(prev=>prev?{...prev,rows:prev.rows.map((row,i)=>i===index?{...row,suggested_type:v as TransactionType}:row)}:null)}>
                         <SelectTrigger className="w-24 h-8 text-xs"><SelectValue /></SelectTrigger>
                         <SelectContent>{(r.direction==="in"?[["income","收入","Income"],["refund","退款","Refund"],["transfer","转账","Transfer"]]:[["expense","支出","Expense"],["transfer","转账","Transfer"]]).map(([id,zh,en])=><SelectItem key={id} value={id}>{lang==="en"?en:zh}</SelectItem>)}</SelectContent>
                       </Select>
