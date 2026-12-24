@@ -67,6 +67,7 @@ export interface Account {
   opening_balance: number;
   statement_day?: number;
   due_day?: number;
+  payment_due_date?: string; // Exact due date explicitly entered from a real statement.
   archived: boolean;
   created_at: string;
 }

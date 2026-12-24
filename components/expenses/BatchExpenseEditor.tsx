@@ -4,7 +4,7 @@ import { useLiveQuery } from "dexie-react-hooks";
 import { applyStatementAccount, existingTransferMatches, summarizeBillRows, type StatementDirection } from "@/lib/statement-flow";
 import { useLocalApp } from "@/lib/local-mode";
 import { db } from "@/lib/db/dexie";
-import { INCOME_CATEGORIES, INCOME_OTHER_ID, isIncomeCategoryId } from "@/lib/income";
+import { INCOME_CATEGORIES, INCOME_OTHER_ID, isIncomeCategoryId, safeIncomeCategoryId } from "@/lib/income";
 import React, { useMemo, useState } from "react";
 import { Plus, Trash2, Loader2, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -57,7 +57,7 @@ export function BatchExpenseEditor({
   const {activeLedgerId,userId}=useLocalApp();
   const history=useLiveQuery(()=>db.expenses.filter(e=>e.type==="transfer"&&e.status==="confirmed"&&!e.is_deleted&&(e.ledger_id??"local-default")===activeLedgerId&&(e.user_id===userId||e.user_id==="local")).toArray(),[activeLedgerId,userId])??[];
   const accounts = useLiveQuery(()=>db.accounts.filter(a=>!a.archived).toArray(),[]) ?? [];
-  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income" && !c.archived).toArray(),[]) ?? INCOME_CATEGORIES;
+  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income" && isIncomeCategoryId(c.id) && !c.archived).toArray(),[]) ?? INCOME_CATEGORIES;
   const [rows, setRows] = useState<BatchRow[]>(initialRows);
   const [statementId,setStatementId]=useState(initialRows[0]?.statement_account_id??"");
   const [error, setError] = useState<string | null>(null);
@@ -356,14 +356,14 @@ export function BatchExpenseEditor({
               />
 
               <div className="col-span-3">
-                {row.type==="income" ? <Select value={isIncomeCategoryId(row.category_id)?row.category_id:INCOME_OTHER_ID} onValueChange={v=>updateRow(row._key,{category_id:v})}>
+                {row.type==="income" ? <Select key="income-category" value={safeIncomeCategoryId(row.category_id)} onValueChange={v=>{if(isIncomeCategoryId(v))updateRow(row._key,{category_id:v});}}>
                   <SelectTrigger className="h-8 w-full text-xs"><SelectValue /></SelectTrigger>
                   <SelectContent>{incomeCategories.map(c=><SelectItem key={c.id} value={c.id}>{lang==="en"?c.name_en:c.name}</SelectItem>)}</SelectContent>
                 </Select> : row.type!=="transfer" && <Select
-                  value={row.category}
-                  onValueChange={(v) =>
-                    updateRow(row._key, { category: v as ExpenseCategory })
-                  }
+                  key="expense-category" value={row.category}
+                  onValueChange={(v) => {
+                    if(EXPENSE_CATEGORIES.includes(v as ExpenseCategory)) updateRow(row._key, { category: v as ExpenseCategory });
+                  }}
                   disabled={isSubmitting}
                 >
                   <SelectTrigger className="h-8 w-full px-2 text-xs">

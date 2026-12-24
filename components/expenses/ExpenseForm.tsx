@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   Plus,
@@ -36,7 +36,7 @@ import {
   type ExpenseItem,
   type TransactionType,
 } from "@/lib/types/expense";
-import { INCOME_OTHER_ID, INCOME_CATEGORIES, isIncomeCategoryId, incomeCategoryLabel } from "@/lib/income";
+import { INCOME_CATEGORIES, isIncomeCategoryId, incomeCategoryLabel, safeIncomeCategoryId } from "@/lib/income";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -115,8 +115,9 @@ export function ExpenseForm({
   const [category, setCategory] = useState<ExpenseCategory>(
     initialValues?.category ?? "other"
   );
-  const [incomeId, setIncomeId] = useState(isIncomeCategoryId(initialValues?.category_id) ? initialValues!.category_id! : INCOME_OTHER_ID);
-  const incomeCategories = [...categories.filter(c=>c.kind==="income" && (!c.archived || c.id===incomeId)), ...INCOME_CATEGORIES.filter(c=>!categories.some(x=>x.id===c.id))];
+  const [incomeId, setIncomeId] = useState(safeIncomeCategoryId(initialValues?.category_id));
+  const selectedIncomeId = safeIncomeCategoryId(incomeId);
+  const incomeCategories = [...categories.filter(c=>c.kind==="income" && isIncomeCategoryId(c.id) && (!c.archived || c.id===selectedIncomeId)), ...INCOME_CATEGORIES.filter(c=>!categories.some(x=>x.id===c.id && x.kind==="income"))];
   const [subcategoryId, setSubcategoryId] = useState<string>(
     initialValues?.subcategory_id ?? "none"
   );
@@ -139,11 +140,7 @@ export function ExpenseForm({
   const [learnRulePrompt, setLearnRulePrompt] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const subCategories = useMemo(
-    () =>
-      categories.filter((c) => c.parent_id === `cat-${category}`),
-    [categories, category]
-  );
+  const subCategories = categories.filter((c) => c.parent_id === `cat-${category}`);
 
   const isUncertain = (field: string) => uncertainFields.includes(field);
   const highlightClass = (field: string) =>
@@ -258,7 +255,7 @@ export function ExpenseForm({
       total_amount: Number(parsedAmount.toFixed(2)),
       currency,
       category: txType === "income" ? "other" : category,
-      category_id: txType === "income" ? incomeId : `cat-${category}`,
+      category_id: txType === "income" ? selectedIncomeId : `cat-${category}`,
       subcategory_id: txType === "income" ? null : subcategoryId !== "none" ? subcategoryId : null,
       items: txType === "expense" || txType === "refund" ? cleanedItems : [],
       notes: notes.trim(),
@@ -396,18 +393,18 @@ export function ExpenseForm({
       </div>
 
       {txType === "income" ? (
-        <div className="space-y-1.5">
+        <div key="income-category" className="space-y-1.5">
           <Label>{lang === "en" ? "Income category" : "收入分类"}</Label>
-          <Select value={incomeId} onValueChange={setIncomeId} disabled={isSubmitting}>
+          <Select key="income-category-select" value={selectedIncomeId} onValueChange={v=>{if(isIncomeCategoryId(v))setIncomeId(v);}} disabled={isSubmitting}>
             <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
             <SelectContent>
-              {!incomeCategories.some(c=>c.id===incomeId) && <SelectItem value={incomeId}>{incomeCategoryLabel(incomeId,categories,lang)}</SelectItem>}
+              {!incomeCategories.some(c=>c.id===selectedIncomeId) && <SelectItem value={selectedIncomeId}>{incomeCategoryLabel(selectedIncomeId,categories,lang)}</SelectItem>}
               {incomeCategories.map(c=><SelectItem key={c.id} value={c.id}>{lang==="en"?c.name_en:c.name}</SelectItem>)}
             </SelectContent>
           </Select>
         </div>
       ) : txType !== "transfer" && (
-      <div className="space-y-1.5">
+      <div key="expense-category" className="space-y-1.5">
         <div className="flex items-center justify-between">
           <Label>{t.form.category}</Label>
           {isUncertain("category") && (
@@ -416,7 +413,8 @@ export function ExpenseForm({
         </div>
         <Select
           value={category}
-          onValueChange={(v) => handleCategoryChange(v as ExpenseCategory)}
+          key="expense-category-select"
+          onValueChange={(v) => {if(EXPENSE_CATEGORIES.includes(v as ExpenseCategory))handleCategoryChange(v as ExpenseCategory);}}
           disabled={isSubmitting}
         >
           <SelectTrigger className={cn("w-full", highlightClass("category"))}>

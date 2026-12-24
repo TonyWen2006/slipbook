@@ -18,6 +18,11 @@ export function incomeCategoryId(key?: string | null): string {
 export function isIncomeCategoryId(id?: string | null): boolean {
   return Boolean(id?.startsWith("income-"));
 }
+
+/** Radix emits an empty value when a hidden native select loses its previous option. */
+export function safeIncomeCategoryId(id?: string | null): string {
+  return isIncomeCategoryId(id) ? id! : INCOME_OTHER_ID;
+}
 export function incomeCategoryLabel(id: string | undefined, categories: CategoryRecord[], lang: string): string {
   const found=categories.find(c => c.id===id && c.kind==="income") ?? INCOME_CATEGORIES.find(c=>c.id===id);
   if (found) return lang==="en" ? found.name_en : found.name;

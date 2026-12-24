@@ -46,7 +46,7 @@ export const DEFAULT_ACCOUNTS: Omit<Account, "created_at">[] = [
   { id: "acc-octopus", ledger_id: "local-default", name: "八达通 Octopus", type: "ewallet", currency: "HKD", opening_balance: 0, archived: false },
   { id: "acc-cash", ledger_id: "local-default", name: "现金 Cash", type: "cash", currency: "HKD", opening_balance: 0, archived: false },
   { id: "acc-bank", ledger_id: "local-default", name: "银行卡 Bank", type: "bank", currency: "HKD", opening_balance: 0, archived: false },
-  { id: "acc-credit", ledger_id: "local-default", name: "信用卡 Credit", type: "credit", currency: "HKD", opening_balance: 0, statement_day: 5, due_day: 25, archived: false },
+  { id: "acc-credit", ledger_id: "local-default", name: "信用卡 Credit", type: "credit", currency: "HKD", opening_balance: 0, archived: false },
   { id: "acc-alipay", ledger_id: "local-default", name: "支付宝 Alipay", type: "ewallet", currency: "CNY", opening_balance: 0, archived: false },
   { id: "acc-wechat", ledger_id: "local-default", name: "微信支付 WeChat", type: "ewallet", currency: "CNY", opening_balance: 0, archived: false },
 ];

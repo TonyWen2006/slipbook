@@ -44,10 +44,8 @@ import {
 } from "@/lib/onboarding";
 import { localDateISO, spendingTrend } from "@/lib/spending-trends";
 import { detectSubscriptions, upcomingSubscriptions } from "@/lib/subscriptions";
-import {
-  downloadIcsReminders,
-  type CalendarReminderEvent,
-} from "@/lib/ics-export";
+import { downloadIcsReminders } from "@/lib/ics-export";
+import { buildUpcomingReminders } from "@/lib/reminders";
 import { downloadMonthlyShareCard } from "@/lib/share-card";
 import {
   CATEGORY_BADGE_STYLES,
@@ -262,55 +260,9 @@ export default function DashboardPage() {
   );
 
   // In-app reminders + .ics export events
-  const upcomingReminders = useMemo<CalendarReminderEvent[]>(() => {
-    const list: CalendarReminderEvent[] = [];
-    const today = new Date();
-
-    for (const acc of accounts) {
-      if (acc.type === "credit" && acc.due_day && !acc.archived) {
-        const day = Math.min(acc.due_day, new Date(today.getFullYear(), today.getMonth()+1,0).getDate());
-        const due = new Date(today.getFullYear(), today.getMonth(), day);
-        if (localDateISO(due) < todayISO) {
-          const nextMonth = new Date(today.getFullYear(),today.getMonth()+1,1);
-          nextMonth.setDate(Math.min(acc.due_day,new Date(nextMonth.getFullYear(),nextMonth.getMonth()+1,0).getDate()));
-          due.setTime(nextMonth.getTime());
-        }
-        const dueISO = localDateISO(due);
-        list.push({
-          uid: `due-${acc.id}-${dueISO}`,
-          title: `${acc.name} ${lang === "en" ? "Payment Due" : "信用卡还款日"}`,
-          description: `${acc.name} due day`,
-          dateISO: dueISO,
-        });
-      }
-    }
-
-    const subs = upcomingSubscriptions(subscriptions, todayISO);
-    for (const s of subs.slice(0, 5)) {
-      list.push({
-        uid: `sub-${s.id}-${s.next_expected_date}`,
-        title: `${s.merchant_name} ${lang === "en" ? "Renewal" : "订阅扣款"} (${formatMoney(s.average_amount, s.currency)})`,
-        description: `Expected ${s.cadence} charge`,
-        dateISO: s.next_expected_date,
-      });
-    }
-
-    for (const e of allExpenses.filter((x) => x.is_warranty)) {
-      const expDate = new Date(e.transaction_date);
-      expDate.setMonth(expDate.getMonth() + (e.warranty_months || 12));
-      const daysLeft = Math.ceil((expDate.getTime() - Date.now()) / 86400000);
-      if (daysLeft > 0 && daysLeft <= 45) {
-        list.push({
-          uid: `warranty-${e.id}`,
-          title: `${e.merchant_name} ${lang === "en" ? "Warranty Expires" : "保修即将到期"}`,
-          description: `Purchased ${e.transaction_date}`,
-          dateISO: expDate.toISOString().slice(0, 10),
-        });
-      }
-    }
-
-    return list.sort((a, b) => a.dateISO.localeCompare(b.dateISO)).slice(0, 6);
-  }, [accounts, allExpenses, lang, subscriptions, todayISO]);
+  const upcomingReminders = useMemo(() => buildUpcomingReminders({
+    accounts, expenses: allExpenses, ledgerId: activeLedgerId, today: todayISO, lang,
+  }), [accounts, allExpenses, activeLedgerId, todayISO, lang]);
 
   const latestDigest = useMemo(
     () => reports.find((r) => r.period_type === digestType) ?? null,
@@ -794,6 +746,7 @@ export default function DashboardPage() {
             {upcomingReminders.map((r) => (
               <span
                 key={r.uid}
+                title={r.description}
                 className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/40 px-2.5 py-1 text-xs"
               >
                 <span className="font-mono text-muted-foreground">

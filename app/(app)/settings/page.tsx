@@ -3,6 +3,7 @@
 import { convertAmount } from "@/lib/exchange-rates";
 import { IncomeCategorySettings } from "@/components/expenses/IncomeCategorySettings";
 import { reportingAmount } from "@/lib/ledger-money";
+import { isValidReminderDate } from "@/lib/reminders";
 
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
@@ -73,6 +74,30 @@ import {
 } from "@/lib/types/expense";
 import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
+
+function PaymentDueDateEditor({accountId, dueDate, lang}:{accountId:string;dueDate?:string;lang:string}) {
+  const [date,setDate]=useState(dueDate ?? "");
+  const [saving,setSaving]=useState(false);
+  const [error,setError]=useState(false);
+  const en=lang==="en";
+  const save=async(value:string)=>{
+    if(value && !isValidReminderDate(value)) return;
+    setSaving(true);setError(false);
+    try { await db.accounts.update(accountId,{payment_due_date:value || undefined});setDate(value); }
+    catch { setError(true); }
+    finally { setSaving(false); }
+  };
+  return <div className="mt-2 space-y-1.5">
+    <Label htmlFor={`due-${accountId}`} className="text-xs">{en?"Actual statement payment due date":"实际账单还款日"}</Label>
+    <div className="flex flex-wrap items-center gap-2">
+      <Input id={`due-${accountId}`} type="date" value={date} onChange={e=>setDate(e.target.value)} className="h-8 w-auto text-xs" disabled={saving}/>
+      <Button type="button" size="sm" variant="outline" disabled={saving||date===(dueDate??"")||!isValidReminderDate(date)} onClick={()=>void save(date)}>{en?"Save":"保存"}</Button>
+      {dueDate&&<Button type="button" size="sm" variant="ghost" disabled={saving} onClick={()=>void save("")}>{en?"Clear / paid":"清除 / 已还款"}</Button>}
+    </div>
+    <p className="text-xs text-muted-foreground">{en?"Enter the date from your statement. No date is assumed; update or clear it after payment.":"请填写真实账单上的日期，不会自动推算；还款后请更新或清除。"}</p>
+    {error&&<p className="text-xs text-destructive">{en?"Unable to save date.":"保存日期失败。"}</p>}
+  </div>;
+}
 
 export default function SettingsPage() {
   const { t, lang } = useI18n();
@@ -580,8 +605,9 @@ export default function SettingsPage() {
             {accounts.map((acc) => (
               <div
                 key={acc.id}
-                className="flex items-center justify-between px-3.5 py-2.5 text-xs"
+                className="px-3.5 py-2.5 text-xs"
               >
+                <div className="flex items-center justify-between gap-2">
                 <div>
                   <span className="font-medium">{acc.name}</span>
                   <span className="ml-2 text-muted-foreground uppercase">
@@ -591,6 +617,8 @@ export default function SettingsPage() {
                 <span className="font-mono font-semibold">
                   {formatMoney(accountBalances.get(acc.id) ?? 0, acc.currency)}
                 </span>
+                </div>
+                {acc.type==="credit" && activeLedgerId!=="sandbox" && <PaymentDueDateEditor key={`${acc.id}-${acc.payment_due_date??""}`} accountId={acc.id} dueDate={acc.payment_due_date} lang={lang}/>}
               </div>
             ))}
           </div>
