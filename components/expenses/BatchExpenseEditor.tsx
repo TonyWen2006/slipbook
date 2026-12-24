@@ -1,5 +1,8 @@
 "use client";
 
+import { useLiveQuery } from "dexie-react-hooks";
+import { db } from "@/lib/db/dexie";
+import { INCOME_CATEGORIES, INCOME_OTHER_ID, isIncomeCategoryId } from "@/lib/income";
 import React, { useMemo, useState } from "react";
 import { Plus, Trash2, Loader2, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -20,6 +23,7 @@ import {
   type Currency,
   type ExpenseCategory,
   type ExpenseItem,
+  type TransactionType,
 } from "@/lib/types/expense";
 import type { ExpenseFormValues } from "./ExpenseForm";
 import { useI18n } from "@/lib/i18n";
@@ -44,7 +48,9 @@ export function BatchExpenseEditor({
   onSubmit,
   onCancel,
 }: BatchExpenseEditorProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const accounts = useLiveQuery(()=>db.accounts.filter(a=>!a.archived).toArray(),[]) ?? [];
+  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income" && !c.archived).toArray(),[]) ?? INCOME_CATEGORIES;
   const [rows, setRows] = useState<BatchRow[]>(initialRows);
   const [error, setError] = useState<string | null>(null);
 
@@ -103,6 +109,7 @@ export function BatchExpenseEditor({
 
     for (let i = 0; i < selectedRows.length; i++) {
       const r = selectedRows[i];
+      if (r.type==="transfer" && (!r.account_id || !r.to_account_id || r.account_id===r.to_account_id)) {setError(lang==="en"?"Choose two different transfer accounts.":"请选择两个不同的转账账户。");return;}
       if (!r.merchant_name.trim()) {
         setError(`#${i + 1}: ${t.form.requiredMerchant}`);
         return;
@@ -117,7 +124,8 @@ export function BatchExpenseEditor({
       type: r.type ?? "expense",
       account_id: r.account_id,
       to_account_id: r.to_account_id,
-      subcategory_id: r.subcategory_id,
+      category_id: r.type==="income" ? (isIncomeCategoryId(r.category_id) ? r.category_id : INCOME_OTHER_ID) : undefined,
+      subcategory_id: r.type==="income" ? null : r.subcategory_id,
       is_warranty: r.is_warranty,
       warranty_months: r.warranty_months,
       is_recurring: r.is_recurring,
@@ -125,8 +133,8 @@ export function BatchExpenseEditor({
       transaction_date: r.transaction_date || getTodayISO(),
       total_amount: Number(Number(r.total_amount).toFixed(2)),
       currency: r.currency,
-      category: r.category,
-      items: r.items,
+      category: r.type==="income" ? "other" : r.category,
+      items: r.type==="income" || r.type==="transfer" ? [] : r.items,
       notes: r.notes.trim(),
       tags: r.tags,
     }));
@@ -247,6 +255,20 @@ export function BatchExpenseEditor({
               </Button>
             </div>
 
+            <div className="flex flex-wrap gap-2 pl-7">
+              <Select value={row.type??"expense"} onValueChange={v=>updateRow(row._key,{type:v as TransactionType,category_id:v==="income"?INCOME_OTHER_ID:undefined})}>
+                <SelectTrigger className="h-8 w-28 text-xs"><SelectValue /></SelectTrigger>
+                <SelectContent>{[["expense","支出","Expense"],["income","收入","Income"],["refund","退款","Refund"],["transfer","转账","Transfer"]].map(([id,zh,en])=><SelectItem key={id} value={id}>{lang==="en"?en:zh}</SelectItem>)}</SelectContent>
+              </Select>
+              <Select value={row.account_id??"acc-octopus"} onValueChange={v=>updateRow(row._key,{account_id:v})}>
+                <SelectTrigger className="h-8 w-36 text-xs"><SelectValue placeholder={lang==="en"?"Account":"账户"} /></SelectTrigger>
+                <SelectContent>{accounts.map(a=><SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
+              </Select>
+              {row.type==="transfer" && <Select value={row.to_account_id??""} onValueChange={v=>updateRow(row._key,{to_account_id:v})}>
+                <SelectTrigger className="h-8 w-36 text-xs"><SelectValue placeholder={lang==="en"?"To account":"转入账户"} /></SelectTrigger>
+                <SelectContent>{accounts.filter(a=>a.id!==row.account_id).map(a=><SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
+              </Select>}
+            </div>
             <div className="grid grid-cols-12 gap-1.5 pl-7">
               <Input
                 type="number"
@@ -296,7 +318,10 @@ export function BatchExpenseEditor({
               />
 
               <div className="col-span-3">
-                <Select
+                {row.type==="income" ? <Select value={isIncomeCategoryId(row.category_id)?row.category_id:INCOME_OTHER_ID} onValueChange={v=>updateRow(row._key,{category_id:v})}>
+                  <SelectTrigger className="h-8 w-full text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>{incomeCategories.map(c=><SelectItem key={c.id} value={c.id}>{lang==="en"?c.name_en:c.name}</SelectItem>)}</SelectContent>
+                </Select> : row.type!=="transfer" && <Select
                   value={row.category}
                   onValueChange={(v) =>
                     updateRow(row._key, { category: v as ExpenseCategory })
@@ -313,7 +338,7 @@ export function BatchExpenseEditor({
                       </SelectItem>
                     ))}
                   </SelectContent>
-                </Select>
+                </Select>}
               </div>
             </div>
           </div>

@@ -59,7 +59,7 @@ export function computeMonthlyCloseSummary(params: {
 
   const monthTxns = statementTxns.filter(
     (t) =>
-      t.direction === "out" &&
+      t.direction === "out" && t.suggested_type !== "transfer" &&
       t.match_status !== "ignored" &&
       (t.txn_time || "").startsWith(month)
   );

@@ -35,6 +35,7 @@ import {
   BatchExpenseEditor,
   type BatchRow,
 } from "@/components/expenses/BatchExpenseEditor";
+import { extractedType, incomeCategoryId } from "@/lib/income";
 import { QuickVoiceLog } from "@/components/scan/QuickVoiceLog";
 import {
   compressReceiptImage,
@@ -67,7 +68,7 @@ import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
 type ScanStage = "idle" | "processing" | "review" | "saved";
-const CLIENT_PROMPT_VERSION = "v2.2";
+const CLIENT_PROMPT_VERSION = "v2.3";
 
 function ScanPageContent() {
   const { t, lang } = useI18n();
@@ -142,7 +143,8 @@ function ScanPageContent() {
             return {
               _key: crypto.randomUUID(),
               selected: true,
-              type: item.is_refund ? "refund" as const : "expense" as const,
+              type: extractedType(item),
+              category_id: extractedType(item)==="income" ? incomeCategoryId(item.income_category) : undefined,
               merchant_name: item.merchant_name,
               transaction_date: item.date || getTodayISO(),
               total_amount: item.total_amount,
@@ -203,12 +205,14 @@ function ScanPageContent() {
             new Set([
               ...ruled.tags,
               ...(needsInboxReview ? ["low-confidence"] : []),
+              ...(single.uncertain_fields?.includes("type") ? ["type-uncertain"] : []),
               ...(mCheck.checked && !mCheck.valid ? ["math-mismatch"] : []),
             ])
           );
 
           const nextInitial: Partial<ExpenseFormValues> = {
-            type: single.is_refund ? "refund" : "expense",
+            type: extractedType(single),
+            category_id: extractedType(single)==="income" ? incomeCategoryId(single.income_category) : undefined,
             account_id: ruled.account_id || "acc-octopus",
             merchant_name: single.merchant_name,
             transaction_date: single.date || getTodayISO(),
@@ -242,7 +246,8 @@ function ScanPageContent() {
             const draft = await localCreateExpense(
               {
                 ledger_id: activeLedgerId,
-                type: single.is_refund ? "refund" : "expense",
+                type: extractedType(single),
+            category_id: extractedType(single)==="income" ? incomeCategoryId(single.income_category) : undefined,
                 account_id: ruled.account_id || "acc-octopus",
                 merchant_name: single.merchant_name || (lang === "en" ? "Unverified Receipt" : "待核对小票"),
                 transaction_date: single.date || getTodayISO(),
@@ -286,8 +291,8 @@ function ScanPageContent() {
           } else {
             setAutoDraftId(null);
             setRoutedToInboxReason(null);
-            setQuickConfirmMode(true);
-            setShowFullForm(false);
+            setQuickConfirmMode(extractedType(single)==="expense");
+            setShowFullForm(extractedType(single)!=="expense");
           }
         }
 
@@ -527,14 +532,14 @@ function ScanPageContent() {
 
   useEffect(() => {
     // Handle Quick Ingest deep links (/scan?ingest=1&merchant=...&amount=...)
-    if (searchParams.get("ingest") === "1" && !shareConsumedRef.current) {
+    if ((searchParams.get("ingest") === "1" || searchParams.get("type")==="income") && !shareConsumedRef.current) {
       shareConsumedRef.current = true;
       const m = searchParams.get("merchant") || "";
       const a = Number(searchParams.get("amount") || 0);
       const c = (searchParams.get("currency") || primaryCurrency) as ExpenseFormValues["currency"];
       const d = searchParams.get("date") || getTodayISO();
       setInitialValues({
-        type: "expense",
+        type: searchParams.get("type")==="income" ? "income" : "expense",
         account_id: "acc-octopus",
         merchant_name: m,
         total_amount: a,
@@ -575,7 +580,7 @@ function ScanPageContent() {
     if (file) void handleFile(file);
   };
 
-  const handleManualEntry = () => {
+  const handleManualEntry = (type: "expense" | "income" = "expense") => {
     setCompressed(null);
     setImageHash(null);
     setPerceptualHash(null);
@@ -591,7 +596,8 @@ function ScanPageContent() {
     setSaveError(null);
     setUncertainFields([]);
     setInitialValues({
-      type: "expense",
+      type,
+      category_id: type==="income" ? incomeCategoryId() : undefined,
       account_id: "acc-octopus",
       merchant_name: "",
       transaction_date: getTodayISO(),
@@ -857,12 +863,13 @@ function ScanPageContent() {
           <Button
             type="button"
             variant="ghost"
-            onClick={handleManualEntry}
+            onClick={() => handleManualEntry(searchParams.get("type")==="income" ? "income" : "expense")}
             className="w-full gap-2 text-xs text-muted-foreground hover:text-foreground"
           >
             <PenLine className="h-3.5 w-3.5" />
             {t.scan.manualEntry}
           </Button>
+          <Button type="button" variant="outline" onClick={()=>handleManualEntry("income")} className="w-full gap-2 text-xs">{lang==="en"?"Record income":"记收入"}</Button>
         </div>
       )}
 

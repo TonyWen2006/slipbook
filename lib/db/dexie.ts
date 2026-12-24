@@ -1,6 +1,7 @@
 "use client";
 
 import { attachReceiptMetadata, canAttachReceipt } from "@/lib/receipt-evidence";
+import { INCOME_CATEGORIES, normalizeCategoryId, validateConfirmedTransfer } from "@/lib/income";
 import Dexie, { type Table } from "dexie";
 import { allocateAmount, createFxSnapshot } from "@/lib/ledger-money";
 import { getCachedExchangeRates, getPrimaryCurrency } from "@/lib/exchange-rates";
@@ -168,6 +169,9 @@ export async function ensureSeedData(): Promise<void> {
   if (catCount === 0) {
     await db.categories.bulkPut(BUILTIN_CATEGORIES);
   }
+  const missingIncome = await db.categories.bulkGet(INCOME_CATEGORIES.map(c=>c.id));
+  const missing = INCOME_CATEGORIES.filter((_, i)=>!missingIncome[i]);
+  if (missing.length) await db.categories.bulkPut(missing);
 }
 
 export async function requestPersistentStorage(): Promise<boolean> {
@@ -318,6 +322,7 @@ export async function localCreateExpense(
     pendingExtract?: boolean;
   }
 ): Promise<Expense> {
+  validateConfirmedTransfer(input);
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
   let localImageId: string | null = null;
@@ -352,7 +357,7 @@ export async function localCreateExpense(
     currency: input.currency,
     ...currentFxSnapshot(input.total_amount, input.currency),
     category: input.category,
-    category_id: input.category_id || `cat-${input.category}`,
+    category_id: normalizeCategoryId(input.type, input.category, input.category_id),
     subcategory_id: input.subcategory_id ?? null,
     items: input.items,
     notes: input.notes,
@@ -413,6 +418,7 @@ export async function localCreateBatchExpenses(
   }
 ): Promise<Expense[]> {
   if (inputs.length === 0) return [];
+  inputs.forEach(validateConfirmedTransfer);
   const now = new Date().toISOString();
 
   let localImageId: string | null = null;
@@ -441,7 +447,7 @@ export async function localCreateBatchExpenses(
     currency: input.currency,
     ...currentFxSnapshot(input.total_amount, input.currency),
     category: input.category,
-    category_id: input.category_id || `cat-${input.category}`,
+    category_id: normalizeCategoryId(input.type, input.category, input.category_id),
     subcategory_id: input.subcategory_id ?? null,
     items: input.items,
     notes: input.notes,
@@ -494,13 +500,13 @@ export async function localUpdateExpense(
   const currency = updates.currency ?? existing.currency;
   const changed = amount !== existing.total_amount || currency !== existing.currency;
   const fx = changed ? currentFxSnapshot(amount, currency) : { base_currency: existing.base_currency, base_amount: existing.base_amount, fx_rate: existing.fx_rate, fx_rate_date: existing.fx_rate_date };
+  validateConfirmedTransfer({...existing,...updates});
   const updated: Expense = {
     ...existing,
     ...updates,
     ...fx,
-    category_id: updates.category
-      ? `cat-${updates.category}`
-      : existing.category_id,
+    category_id: normalizeCategoryId(updates.type ?? existing.type, updates.category ?? existing.category,
+      updates.category_id ?? (updates.category && updates.category !== existing.category ? undefined : existing.category_id)),
     version: (existing.version ?? 1) + 1,
     sync_status: existing.sync_status === "pending_extract" && updates.status !== "confirmed" ? "pending_extract" : (cloudSyncEnabled || existing.sync_status === "synced" ? "pending" : "local_only"),
     updated_at: now,

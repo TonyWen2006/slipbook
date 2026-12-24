@@ -6,7 +6,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { localCreateExpense } from "@/lib/db/dexie";
 import { fetchAiEndpoint } from "@/lib/api-client";
-import { formatMoney } from "@/lib/types/expense";
+import { ExpenseForm, type ExpenseFormValues } from "@/components/expenses/ExpenseForm";
+import { incomeCategoryId, suggestIncomeKey } from "@/lib/income";
+import { getTodayISO, formatMoney } from "@/lib/types/expense";
 import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
@@ -23,8 +25,9 @@ interface SpeechRecognitionInstance {
 
 export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
   const { lang } = useI18n();
-  const { primaryCurrency, userId, cloudSyncEnabled, isOnline, activeLedgerId } = useLocalApp();
+  const { primaryCurrency, userId, cloudSyncEnabled, isOnline, activeLedgerId, triggerSync } = useLocalApp();
 
+  const [pending, setPending] = useState<Partial<ExpenseFormValues> | null>(null);
   const [text, setText] = useState("");
   const [listening, setListening] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -92,24 +95,10 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
           trimmed.replace(numMatch[0], "").trim() ||
           (lang === "en" ? "Quick Expense" : "快速记账");
 
-        await localCreateExpense(
-          {
-            ledger_id: activeLedgerId,
-            merchant_name: merchant,
-            transaction_date: new Date().toISOString().slice(0, 10),
-            total_amount: amt,
-            currency: primaryCurrency,
-            category: "other",
-            items: [],
-            notes: trimmed,
-            tags: ["quick-log"],
-            status: "confirmed",
-          },
-          { userId, cloudSyncEnabled }
-        );
-        setFeedback(`${merchant} · ${formatMoney(amt, primaryCurrency)}`);
-        setText("");
-        onLogged?.();
+        const type = /收到|到账|到賬|工资|工資|奖学金|獎學金|salary|received|payroll/i.test(trimmed) ? "income" : /退款|refund/i.test(trimmed) ? "refund" : "expense";
+        setPending({type, merchant_name:merchant, transaction_date:getTodayISO(), total_amount:amt,
+          currency:primaryCurrency, category:"other", category_id: type==="income" ? incomeCategoryId(suggestIncomeKey(trimmed)) : undefined,
+          notes:trimmed, tags:["quick-log"], items:[]});
         return;
       }
 
@@ -123,30 +112,28 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
       }
 
       const d = json.data;
-      await localCreateExpense(
-        {
-          ledger_id: activeLedgerId,
-          merchant_name: d.merchant_name,
-          transaction_date: d.date,
-          total_amount: d.total_amount,
-          currency: d.currency,
-          category: d.category,
-          items: [],
-          notes: d.notes || "",
-          tags: Array.isArray(d.tags) ? d.tags : [],
-          status: "confirmed",
-        },
-        { userId, cloudSyncEnabled }
-      );
-
-      setFeedback(`${d.merchant_name} · ${formatMoney(d.total_amount, d.currency)}`);
-      setText("");
-      onLogged?.();
+      setPending({
+        type:d.type ?? "expense", merchant_name:d.merchant_name, transaction_date:d.date,
+        total_amount:d.total_amount, currency:d.currency, category:d.category,
+        category_id:d.type==="income" ? incomeCategoryId(d.income_category) : undefined,
+        notes:d.notes || "", tags:Array.isArray(d.tags)?d.tags:[], items:[],
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Quick log failed");
     } finally {
       setLoading(false);
     }
+  };
+
+  const savePending = async (values: ExpenseFormValues) => {
+    setLoading(true); setError(null);
+    try {
+      await localCreateExpense({...values, ledger_id:activeLedgerId, status:"confirmed"}, {userId,cloudSyncEnabled});
+      if (cloudSyncEnabled && isOnline) void triggerSync();
+      setFeedback(`${values.merchant_name} · ${formatMoney(values.total_amount,values.currency)}`);
+      setPending(null); setText(""); onLogged?.();
+    } catch(err) {setError(err instanceof Error ? err.message : "Save failed");}
+    finally {setLoading(false);}
   };
 
   return (
@@ -184,19 +171,26 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
         <Button
           type="submit"
           size="sm"
-          disabled={loading || !text.trim()}
+          disabled={loading || !!pending || !text.trim()}
           className="h-10 rounded-xl px-4 shrink-0"
         >
           {loading ? (
             <Loader2 className="h-4 w-4 animate-spin" />
           ) : lang === "en" ? (
-            "Save"
+            "Review"
           ) : (
             "记账"
           )}
         </Button>
       </form>
 
+      {pending && (
+        <div className="border-t border-border pt-3">
+          <p className="text-xs text-muted-foreground mb-3">{lang==="en"?"Confirm transaction type, amount and account before saving.":"请确认收支类型、金额和账户后保存。"}</p>
+          <ExpenseForm initialValues={pending} submitLabel={lang==="en"?"Confirm & save":"确认并保存"} isSubmitting={loading}
+            onSubmit={savePending} extraActions={<Button type="button" variant="outline" onClick={()=>setPending(null)}>{lang==="en"?"Cancel":"取消"}</Button>} />
+        </div>
+      )}
       {feedback && (
         <p className="inline-flex items-center gap-1 text-xs text-emerald-700 font-medium">
           <Check className="h-3.5 w-3.5" />

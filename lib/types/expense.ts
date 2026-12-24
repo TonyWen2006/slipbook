@@ -81,6 +81,7 @@ export interface CategoryRecord {
   kind: "expense" | "income";
   color: string;
   is_builtin: boolean;
+  archived?: boolean;
 }
 
 export const ExpenseItemSchema = z.object({
@@ -158,6 +159,7 @@ export interface StatementTxn {
   match_status: "unmatched" | "matched" | "pending" | "ignored";
   import_batch_id: string;
   raw_note?: string;
+  suggested_type?: TransactionType;
   created_at: string;
 }
 
@@ -245,6 +247,8 @@ export const ReceiptExtractionSchema = z.object({
   currency: z.enum(CURRENCIES).catch("HKD").default("HKD"),
   category: z.enum(EXPENSE_CATEGORIES).catch("other").default("other"),
   items: z.array(ExpenseItemSchema).default([]),
+  type: z.enum(["expense","income","refund","transfer"]).optional(),
+  income_category: z.enum(["salary","bonus","freelance","scholarship","allowance","gift","investment","other"]).optional(),
   is_refund: z.boolean().catch(false).default(false),
   is_warranty: z.boolean().catch(false).default(false),
   warranty_months: z.coerce.number().int().min(0).max(120).catch(0).default(0),

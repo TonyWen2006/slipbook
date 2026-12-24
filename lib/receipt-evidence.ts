@@ -4,7 +4,7 @@ import type { MonthlyCloseSummary } from "@/lib/monthly-close";
 export function canAttachReceipt(expense: Expense): boolean {
   return !expense.is_deleted && expense.status === "confirmed" &&
     expense.sync_status !== "pending_extract" &&
-    ["expense", "refund"].includes(expense.type ?? "expense") &&
+    ["expense", "refund", "income"].includes(expense.type ?? "expense") &&
     !expense.local_image_id && !expense.receipt_image_path;
 }
 

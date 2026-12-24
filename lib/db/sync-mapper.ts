@@ -1,3 +1,4 @@
+import { normalizeCategoryId } from "@/lib/income";
 import type { Expense, TransactionType } from "@/lib/types/expense";
 
 export const SYNC_SCHEMA_VERSION = 2;
@@ -66,7 +67,7 @@ export function toRemoteExpense(
     base_currency: exp.base_currency ?? null,
     fx_rate_date: exp.fx_rate_date ?? null,
     category: exp.category,
-    category_id: exp.category_id || `cat-${exp.category}`,
+    category_id: normalizeCategoryId(exp.type,exp.category,exp.category_id),
     subcategory_id: exp.subcategory_id ?? null,
     items: exp.items,
     notes: exp.notes,
@@ -118,7 +119,7 @@ export function fromRemoteExpense(row: any, local?: Expense): Expense {
     base_currency: row.base_currency ?? undefined,
     fx_rate_date: row.fx_rate_date ?? undefined,
     category: cat,
-    category_id: String(row.category_id ?? local?.category_id ?? `cat-${cat}`),
+    category_id: normalizeCategoryId(txType,cat,String(row.category_id ?? local?.category_id ?? `cat-${cat}`)),
     subcategory_id: row.subcategory_id ?? local?.subcategory_id ?? null,
     items: Array.isArray(row.items) ? row.items : [],
     notes: String(row.notes ?? ""),

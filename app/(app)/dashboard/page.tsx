@@ -32,7 +32,8 @@ import { db } from "@/lib/db/dexie";
 import { fetchAiEndpoint } from "@/lib/api-client";
 import { seedSampleExpenses } from "@/lib/sample-data";
 import { convertAmount } from "@/lib/exchange-rates";
-import { reportingAmount, netReportingAmount } from "@/lib/ledger-money";
+import { incomeCategoryLabel } from "@/lib/income";
+import { reportingAmount, netReportingAmount, summarizeCashFlow } from "@/lib/ledger-money";
 import { computeBudgetForecast } from "@/lib/budget-forecast";
 import { computeMonthlyCloseSummary } from "@/lib/monthly-close";
 import { TermTip } from "@/components/onboarding/TermTip";
@@ -94,6 +95,7 @@ export default function DashboardPage() {
       [activeLedgerId, userId]
     ) ?? [];
 
+  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income").toArray(),[]) ?? [];
   const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
   const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
   const statementTxns = useLiveQuery(() => db.statement_txns.filter((t) => t.ledger_id === activeLedgerId).toArray(), [activeLedgerId]) ?? [];
@@ -134,29 +136,13 @@ export default function DashboardPage() {
   const startDate = useMemo(() => getStartDateForPeriod(period), [period]);
 
   const expenses = useMemo(() => {
-    if (!startDate) return allExpenses;
-    return allExpenses.filter((e) => e.transaction_date >= startDate);
+    const today = localDateISO(new Date());
+    return allExpenses.filter(e=>e.transaction_date<=today && (!startDate || e.transaction_date>=startDate));
   }, [allExpenses, startDate]);
 
-  // Net spending (expense - refund; excludes transfers & income)
-  const netSpending = useMemo(
-    () =>
-      Number(
-        expenses.reduce((sum, e) => sum + toPrimary(e, true), 0).toFixed(2)
-      ),
-    [expenses, toPrimary]
-  );
-
-  const totalIncome = useMemo(
-    () =>
-      Number(
-        expenses
-          .filter((e) => e.type === "income")
-          .reduce((sum, e) => sum + toPrimary(e, false), 0)
-          .toFixed(2)
-      ),
-    [expenses, toPrimary]
-  );
+  const cashFlow=useMemo(()=>summarizeCashFlow(expenses,primaryCurrency,rates),[expenses,primaryCurrency,rates]);
+  const netSpending=cashFlow.spending;
+  const totalIncome=cashFlow.income;
 
   const spendTxCount = useMemo(
     () => expenses.filter((e) => (e.type ?? "expense") === "expense").length,
@@ -440,6 +426,7 @@ export default function DashboardPage() {
               >
                 {lang === "en" ? "Load Sample Data" : "加载示例账单体验"}
               </Button>
+              <Button asChild variant="outline"><Link href="/scan?type=income">{lang==="en"?"Record income":"记收入"}</Link></Button>
               <Button variant="outline" asChild className="rounded-xl text-xs">
                 <Link href="/settings#budgets">{lang === "en" ? "Set budget" : "设置预算"}</Link>
               </Button>
@@ -610,6 +597,16 @@ export default function DashboardPage() {
           </Button>
         </CardContent>
       </Card>
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <Card className="shadow-none py-3 gap-1"><CardContent><p className="text-xs text-muted-foreground">{lang==="en"?"Income":"收入"}</p><p className="font-mono text-xl font-semibold text-emerald-600">{formatMoney(totalIncome,primaryCurrency)}</p></CardContent></Card>
+        <Card className="shadow-none py-3 gap-1"><CardContent><p className="text-xs text-muted-foreground">{lang==="en"?"Net spending":"净支出"}</p><p className="font-mono text-xl font-semibold">{formatMoney(netSpending,primaryCurrency)}</p></CardContent></Card>
+        <Card className="shadow-none py-3 gap-1"><CardContent><p className="text-xs text-muted-foreground">{lang==="en"?"Net cash flow":"收支结余"}</p><p className={cn("font-mono text-xl font-semibold",totalIncome-netSpending>=0?"text-emerald-600":"text-destructive")}>{formatMoney(cashFlow.balance,primaryCurrency)}</p></CardContent></Card>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button asChild variant="outline"><Link href="/scan">{lang==="en"?"Record expense":"记支出"}</Link></Button>
+        <Button asChild><Link href="/scan?type=income">{lang==="en"?"Record income":"记收入"}</Link></Button>
+      </div>
 
       {/* Predictive Budget Forecast + Safe Daily Spend */}
       {budgets.length > 0 ? (
@@ -903,26 +900,7 @@ export default function DashboardPage() {
         </Card>
       ) : (
         <>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <Card className="border-border shadow-none py-4 gap-1 border-t-2 border-t-orange-500">
-              <CardHeader className="pb-1">
-                <CardTitle className="text-xs font-medium text-muted-foreground">
-                  {t.dashboard.totalSpend}
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <p className="text-2xl font-bold font-mono tracking-tight">
-                  {formatMoney(Math.max(0, netSpending), primaryCurrency)}
-                </p>
-                {totalIncome > 0 && (
-                  <p className="text-xs text-emerald-600 font-mono mt-0.5">
-                    +{formatMoney(totalIncome, primaryCurrency)}{" "}
-                    {lang === "en" ? "income" : "收入"}
-                  </p>
-                )}
-              </CardContent>
-            </Card>
-
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <Card className="border-border shadow-none py-4 gap-1 border-t-2 border-t-indigo-500">
               <CardHeader className="pb-1">
                 <CardTitle className="text-xs font-medium text-muted-foreground">
@@ -1106,7 +1084,7 @@ export default function DashboardPage() {
                           CATEGORY_BADGE_STYLES[e.category]
                         )}
                       >
-                        {t.categories[e.category]}
+                        {e.type==="income" ? incomeCategoryLabel(e.category_id,incomeCategories,lang) : t.categories[e.category]}
                       </Badge>
                     </div>
                     <p className="text-xs font-mono text-muted-foreground mt-0.5">

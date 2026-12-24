@@ -35,3 +35,15 @@ export function allocateAmount(total: number, weights: number[]): number[] {
   for (let i = 0; remaining > 0; i++, remaining--) parts[order[i % order.length].i]++;
   return parts.map(v => v / 100);
 }
+
+/** Income and spending are separate flows; refunds reduce spending, transfers are neutral. */
+export function summarizeCashFlow(expenses: Expense[], base: Currency, rates = FALLBACK_RATES) {
+  let income=0, spending=0;
+  for(const e of expenses) {
+    if(e.status!=="confirmed" || e.is_deleted) continue;
+    if(e.type==="income") income+=reportingAmount(e,base,rates);
+    else spending+=netReportingAmount(e,base,rates);
+  }
+  const round=(v:number)=>Number(v.toFixed(2));
+  return {income:round(income),spending:round(spending),balance:round(income-spending)};
+}

@@ -1,3 +1,4 @@
+import { suggestStatementType } from "@/lib/income";
 import type { Currency, StatementTxn } from "@/lib/types/expense";
 
 export interface ParsedBillResult {
@@ -222,6 +223,7 @@ export function parseBillCsv(
       currency:
         source === "alipay" || source === "wechat" ? "CNY" : defaultCurrency,
       direction,
+      suggested_type: suggestStatementType(direction,[merchant,note,dirRaw].join(" ")),
       source,
       external_id: externalId,
       matched_expense_id: null,

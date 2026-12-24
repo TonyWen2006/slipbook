@@ -12,6 +12,8 @@ import {
 export const runtime = "nodejs";
 
 const QuickLogSchema = z.object({
+  type: z.enum(["expense","income","refund","transfer"]).catch("expense").default("expense"),
+  income_category: z.enum(["salary","bonus","freelance","scholarship","allowance","gift","investment","other"]).catch("other").default("other"),
   merchant_name: z.string().trim().catch(""),
   date: z
     .string()
@@ -67,13 +69,13 @@ export async function POST(request: Request) {
       messages: [
         {
           role: "system",
-          content: `Parse a short spoken or typed expense note into strict JSON.
+          content: `Parse a short spoke or typed personal ledger note into strict JSON. Identify type: expense, income, refund, transfer. Income is actual earnings or gifts received; refunds reduce expenses; transfer is only between the same person’s own accounts or top-ups. Never classify an uncertain transfer as confirmed income. Income categories: salary, bonus, freelance, scholarship, allowance, gift, investment, other. Amounts are always positive. The user will confirm type and accounts.
 Today is ${getTodayISO()}. Default currency is ${defaultCurrency}.
 Categories: ${EXPENSE_CATEGORIES.join(", ")}.
 Currencies: ${CURRENCIES.join(", ")}.
 Rule: "merchant_name" MUST be non-empty. If no store name is mentioned (e.g. "午饭 45"), use the meal/item description (e.g. "午饭") as merchant_name.
 Return ONLY JSON:
-{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"currency":"${defaultCurrency}","category":"food","notes":"","tags":[]}`,
+{"type":"expense","income_category":"other","merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"currency":"${defaultCurrency}","category":"food","notes":"","tags":[]}`,
         },
         { role: "user", content: text },
       ],

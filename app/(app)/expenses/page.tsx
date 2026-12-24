@@ -35,6 +35,7 @@ import {
 } from "@/components/expenses/ExpenseForm";
 import { ReceiptAttachment } from "@/components/expenses/ReceiptAttachment";
 import { canAttachReceipt } from "@/lib/receipt-evidence";
+import { incomeCategoryLabel } from "@/lib/income";
 import { SplitTools } from "@/components/expenses/SplitTools";
 import {
   db,
@@ -64,6 +65,8 @@ export default function ExpensesPage() {
   const { cloudSyncEnabled, isOnline, userId, triggerSync, activeLedgerId } =
     useLocalApp();
 
+  const [txFilter, setTxFilter] = useState("all");
+  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income").toArray(),[]) ?? [];
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("all");
   const [accountFilter, setAccountFilter] = useState("all");
@@ -120,8 +123,9 @@ export default function ExpensesPage() {
   const expenses = useMemo(() => {
     const kw = search.trim().toLowerCase();
     return allExpenses.filter((e) => {
+      if (txFilter !== "all" && (e.type ?? "expense") !== txFilter) return false;
       if (onlyMissingReceipt && !canAttachReceipt(e)) return false;
-      if (category !== "all" && e.category !== category) return false;
+      if (category !== "all" && (txFilter==="income" ? (e.category_id?.startsWith("income-") ? e.category_id : "income-other")!==category : e.category !== category)) return false;
       if (accountFilter !== "all" && e.account_id !== accountFilter) return false;
       if (startDate && e.transaction_date < startDate) return false;
       if (endDate && e.transaction_date > endDate) return false;
@@ -143,7 +147,7 @@ export default function ExpensesPage() {
       }
       return true;
     });
-  }, [allExpenses, search, category, accountFilter, startDate, endDate, onlyReimburse, onlyMissingReceipt]);
+  }, [allExpenses, search, category, accountFilter, startDate, endDate, onlyReimburse, onlyMissingReceipt, txFilter]);
 
   const releasePreview = () => {
     if (previewRef.current?.startsWith("blob:")) URL.revokeObjectURL(previewRef.current);
@@ -280,6 +284,7 @@ export default function ExpensesPage() {
   };
 
   const resetFilters = () => {
+    setTxFilter("all");
     setSearch("");
     setCategory("all");
     setAccountFilter("all");
@@ -295,7 +300,7 @@ export default function ExpensesPage() {
       accountFilter !== "all" ||
       startDate ||
       endDate ||
-      onlyReimburse || onlyMissingReceipt
+      onlyReimburse || onlyMissingReceipt || txFilter !== "all"
   );
 
   return (
@@ -306,6 +311,7 @@ export default function ExpensesPage() {
         </h1>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <Button asChild size="sm" variant="outline"><Link href="/scan?type=income">{lang==="en"?"Record income":"记收入"}</Link></Button>
           <Button
             variant="outline"
             size="sm"
@@ -414,7 +420,7 @@ export default function ExpensesPage() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{t.expenses.allCategories}</SelectItem>
-                {EXPENSE_CATEGORIES.map((cat) => (
+                {txFilter==="income" ? incomeCategories.map(c=><SelectItem key={c.id} value={c.id}>{lang==="en"?c.name_en:c.name}</SelectItem>) : EXPENSE_CATEGORIES.map((cat) => (
                   <SelectItem key={cat} value={cat}>
                     {t.categories[cat]}
                   </SelectItem>
@@ -485,6 +491,11 @@ export default function ExpensesPage() {
         </CardContent>
       </Card>
 
+      <div className="flex flex-wrap gap-1 rounded-lg bg-secondary/50 p-1">
+        {[["all","全部","All"],["expense","支出","Expense"],["income","收入","Income"],["refund","退款","Refund"],["transfer","转账","Transfer"]].map(([id,zh,en])=>
+          <button key={id} type="button" aria-pressed={txFilter===id} onClick={()=>{setTxFilter(id);setCategory("all");}}
+            className={cn("flex-1 rounded-md px-2 py-2 text-xs font-medium",txFilter===id?"bg-background shadow-sm":"text-muted-foreground")}>{lang==="en"?en:zh}</button>)}
+      </div>
       {expenses.length === 0 ? (
         <Card className="border-border shadow-none">
           <CardContent className="flex flex-col items-center justify-center gap-3 py-14 text-center">
@@ -518,7 +529,7 @@ export default function ExpensesPage() {
                         CATEGORY_BADGE_STYLES[expense.category]
                       )}
                     >
-                      {t.categories[expense.category]}
+                      {txType==="income" ? incomeCategoryLabel(expense.category_id,incomeCategories,lang) : t.categories[expense.category]}
                     </Badge>
                     {txType !== "expense" && (
                       <Badge variant="secondary" className="text-[10px]">
@@ -685,7 +696,7 @@ export default function ExpensesPage() {
               </div>
             )}
 
-            <SplitTools expense={selected} onSplitComplete={closeDetail} />
+            {(selected.type??"expense")==="expense" && <SplitTools expense={selected} onSplitComplete={closeDetail} />}
 
             {drawerError && (
               <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
@@ -705,6 +716,7 @@ export default function ExpensesPage() {
                 total_amount: selected.total_amount,
                 currency: selected.currency,
                 category: selected.category,
+                category_id: selected.category_id,
                 subcategory_id: selected.subcategory_id,
                 items: selected.items,
                 notes: selected.notes,

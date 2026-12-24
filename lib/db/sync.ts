@@ -9,6 +9,7 @@ import {
 } from "@/lib/db/sync-mapper";
 import { fetchAiEndpoint } from "@/lib/api-client";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
+import { extractedType, incomeCategoryId } from "@/lib/income";
 import type { Expense, ReceiptExtractionResult } from "@/lib/types/expense";
 import { getTodayISO } from "@/lib/types/expense";
 import { createFxSnapshot } from "@/lib/ledger-money";
@@ -94,20 +95,20 @@ export async function processOfflineExtractions(userId = "local", ledgerId = "lo
         const rows = list.map((item, index) => ({
           ...current,
           id: index === 0 ? current.id : crypto.randomUUID(),
-          type: item.is_refund ? "refund" as const : "expense" as const,
+          type: extractedType(item),
           merchant_name: item.merchant_name || current.merchant_name,
           transaction_date: item.date || current.transaction_date || getTodayISO(),
           total_amount: item.total_amount,
           currency: item.currency,
           ...createFxSnapshot(item.total_amount, item.currency, getPrimaryCurrency(), cached.rates, cached.date),
           category: item.category,
-          category_id: `cat-${item.category}`,
+          category_id: extractedType(item)==="income" ? incomeCategoryId(item.income_category) : `cat-${item.category}`,
           items: item.items,
           is_warranty: Boolean(item.is_warranty),
           warranty_months: item.warranty_months || 0,
           status: "draft" as const,
           sync_status: "local_only" as const,
-          tags: [...new Set([...current.tags.filter((tag) => tag !== "offline-pending"), "offline-reviewed", ...(item.confidence !== "high" || item.uncertain_fields.length ? ["low-confidence"] : [])])],
+          tags: [...new Set([...current.tags.filter((tag) => tag !== "offline-pending"), "offline-reviewed", ...(item.confidence !== "high" || item.uncertain_fields.length ? ["low-confidence"] : []), ...(item.uncertain_fields.includes("type")?["type-uncertain"]:[])])],
           created_at: index === 0 ? current.created_at : now,
           updated_at: now,
         }));

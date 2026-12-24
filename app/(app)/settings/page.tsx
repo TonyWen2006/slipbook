@@ -1,6 +1,7 @@
 "use client";
 
 import { convertAmount } from "@/lib/exchange-rates";
+import { IncomeCategorySettings } from "@/components/expenses/IncomeCategorySettings";
 import { reportingAmount } from "@/lib/ledger-money";
 
 import React, { useEffect, useMemo, useState } from "react";
@@ -761,6 +762,8 @@ export default function SettingsPage() {
           </div>
         </CardContent>
       </Card>
+
+      <IncomeCategorySettings />
 
       {/* 4. Budgets */}
       <Card id="budgets">
