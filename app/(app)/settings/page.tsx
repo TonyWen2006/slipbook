@@ -1,5 +1,6 @@
 "use client";
 
+import { convertAmount } from "@/lib/exchange-rates";
 import { reportingAmount } from "@/lib/ledger-money";
 
 import React, { useEffect, useMemo, useState } from "react";
@@ -152,6 +153,8 @@ export default function SettingsPage() {
   const [budgetInputs, setBudgetInputs] = useState<Record<string, string>>({});
   const [rolloverEnabled, setRolloverEnabled] = useState(false);
   const [budgetSaved, setBudgetSaved] = useState(false);
+  const [budgetError, setBudgetError] = useState("");
+  const [budgetSaving, setBudgetSaving] = useState(false);
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
 
   useEffect(() => {
@@ -160,9 +163,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     const totalB = budgets.find((b) => b.category === "total");
-    if (totalB?.rollover !== undefined) {
-      setRolloverEnabled(Boolean(totalB.rollover));
-    }
+    setRolloverEnabled(Boolean(totalB?.rollover));
   }, [budgets]);
 
   // Compute live balance per account
@@ -244,27 +245,36 @@ export default function SettingsPage() {
   const getBudgetValue = (key: string) => {
     if (key in budgetInputs) return budgetInputs[key];
     const found = budgets.find((b) => b.category === key);
-    return found ? String(found.monthly_limit) : "";
+    return found ? String(convertAmount(found.monthly_limit, found.currency, primaryCurrency, rates)) : "";
   };
 
   const handleSaveBudgets = async () => {
-    const keys: Array<"total" | ExpenseCategory> = [
-      "total",
-      ...EXPENSE_CATEGORIES,
-    ];
-    for (const k of keys) {
-      const valStr = getBudgetValue(k);
-      if (k in budgetInputs || k === "total") {
-        await localSaveBudget(
-          k,
-          Number(valStr) || 0,
-          primaryCurrency,
-          k === "total" ? rolloverEnabled : false
-        );
-      }
+    setBudgetError("");
+    setBudgetSaved(false);
+    const keys: Array<"total" | ExpenseCategory> = ["total", ...EXPENSE_CATEGORIES];
+    if (Object.values(budgetInputs).some(v => v.trim() !== "" && (!Number.isFinite(Number(v)) || Number(v) < 0))) {
+      setBudgetError(lang === "en" ? "Enter a valid non-negative budget." : "请输入有效的非负预算金额。");
+      return;
     }
-    setBudgetSaved(true);
-    setTimeout(() => setBudgetSaved(false), 2000);
+    setBudgetSaving(true);
+    try {
+      await db.transaction("rw", db.budgets, async () => {
+        for (const k of keys) {
+          const existing = await db.budgets.get(k);
+          if (k in budgetInputs) {
+            await localSaveBudget(k, Number(budgetInputs[k]) || 0, primaryCurrency, k === "total" && rolloverEnabled);
+          } else if (k === "total" && existing && Boolean(existing.rollover) !== rolloverEnabled) {
+            await db.budgets.put({ ...existing, rollover: rolloverEnabled, updated_at: new Date().toISOString() });
+          }
+        }
+      });
+      setBudgetInputs({});
+      setBudgetSaved(true);
+    } catch {
+      setBudgetError(lang === "en" ? "Could not save budgets. Please retry." : "预算保存失败，请重试。");
+    } finally {
+      setBudgetSaving(false);
+    }
   };
 
   const handleManualSync = async () => {
@@ -753,15 +763,15 @@ export default function SettingsPage() {
       </Card>
 
       {/* 4. Budgets */}
-      <Card>
+      <Card id="budgets">
         <CardHeader>
           <CardTitle className="text-base">
             {lang === "en" ? "Monthly Budgets" : "月度预算"}
           </CardTitle>
           <CardDescription>
             {lang === "en"
-              ? `Amounts in ${primaryCurrency}. Leave blank to skip.`
-              : `单位为 ${primaryCurrency}，留空表示不设限。`}
+              ? `Amounts shown in ${primaryCurrency}. Clear a field or set it to zero to remove its limit.`
+              : `显示币种为 ${primaryCurrency}，清空或设为 0 可删除限额。`}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -813,14 +823,15 @@ export default function SettingsPage() {
             />
             <span>
               {lang === "en"
-                ? "Roll over unspent budget from previous month"
-                : "开启预算结转（上月未花完余额自动结转至本月）"}
+                ? "Estimate one-month rollover using the current limit and prior recorded spending"
+                : "按当前限额及上月已记录支出估算单月结转"}
             </span>
           </label>
 
+          {budgetError && <p role="alert" className="text-xs text-destructive">{budgetError}</p>}
           <div className="flex items-center gap-2 pt-1">
-            <Button size="sm" onClick={() => void handleSaveBudgets()}>
-              {lang === "en" ? "Save Budgets" : "保存预算"}
+            <Button size="sm" disabled={budgetSaving} onClick={() => void handleSaveBudgets()}>
+              {budgetSaving ? (lang === "en" ? "Saving…" : "保存中…") : (lang === "en" ? "Save Budgets" : "保存预算")}
             </Button>
             {budgetSaved && (
               <span className="inline-flex items-center gap-1 text-xs text-emerald-600">

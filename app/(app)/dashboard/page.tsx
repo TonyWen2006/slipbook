@@ -41,7 +41,8 @@ import {
   shouldShowBackupReminder,
   shouldShowProgressCard,
 } from "@/lib/onboarding";
-import { detectSubscriptions } from "@/lib/subscriptions";
+import { localDateISO, spendingTrend } from "@/lib/spending-trends";
+import { detectSubscriptions, upcomingSubscriptions } from "@/lib/subscriptions";
 import {
   downloadIcsReminders,
   type CalendarReminderEvent,
@@ -164,14 +165,16 @@ export default function DashboardPage() {
   const avgAmount = spendTxCount > 0 ? Math.max(0, netSpending) / spendTxCount : 0;
 
   // This month & previous month for Budget Forecast + Rollover
-  const now = new Date();
+  const [now] = useState(() => new Date());
+  const todayISO = localDateISO(now);
+  const monthEnd = localDateISO(new Date(now.getFullYear(), now.getMonth()+1, 0));
   const thisMonthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
   const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
   const prevMonthStart = `${prevMonthDate.getFullYear()}-${String(prevMonthDate.getMonth() + 1).padStart(2, "0")}-01`;
 
   const thisMonthExpenses = useMemo(
-    () => allExpenses.filter((e) => e.transaction_date >= thisMonthStart),
-    [allExpenses, thisMonthStart]
+    () => allExpenses.filter((e) => e.transaction_date >= thisMonthStart && e.transaction_date <= todayISO),
+    [allExpenses, thisMonthStart, todayISO]
   );
   const prevMonthSpent = useMemo(
     () =>
@@ -194,6 +197,13 @@ export default function DashboardPage() {
     [thisMonthExpenses, toPrimary]
   );
 
+  const hasPreviousMonthData = allExpenses.some(e => e.transaction_date >= prevMonthStart &&
+    e.transaction_date < thisMonthStart && ["expense", "refund"].includes(e.type ?? "expense"));
+  const subscriptions = useMemo(() => detectSubscriptions(allExpenses, todayISO), [allExpenses, todayISO]);
+  const expectedCharges = useMemo(() => upcomingSubscriptions(subscriptions, todayISO, monthEnd)
+    .reduce((sum, sub) => sum + convertAmount(sub.average_amount, sub.currency, primaryCurrency, rates), 0),
+    [subscriptions, todayISO, monthEnd, primaryCurrency, rates]);
+  const trend = useMemo(() => spendingTrend(allExpenses, primaryCurrency, rates, now), [allExpenses, primaryCurrency, rates, now]);
   const totalBudgetRecord = budgets.find((b) => b.category === "total");
   const totalForecast = useMemo(() => {
     if (!totalBudgetRecord) return null;
@@ -206,10 +216,12 @@ export default function DashboardPage() {
     return computeBudgetForecast({
       monthlyLimit: limit,
       spentThisMonth: thisMonthNetSpend,
-      previousMonthSpent: Math.max(0, prevMonthSpent),
+      previousMonthSpent: hasPreviousMonthData ? Math.max(0, prevMonthSpent) : undefined,
+      upcomingCharges: expectedCharges,
+      now,
       rolloverEnabled: Boolean(totalBudgetRecord.rollover),
     });
-  }, [totalBudgetRecord, primaryCurrency, rates, thisMonthNetSpend, prevMonthSpent]);
+  }, [totalBudgetRecord, primaryCurrency, rates, thisMonthNetSpend, prevMonthSpent, hasPreviousMonthData, expectedCharges, now]);
 
   const thisMonthByCategory = useMemo(() => {
     const map = new Map<ExpenseCategory, number>();
@@ -267,13 +279,19 @@ export default function DashboardPage() {
   const upcomingReminders = useMemo<CalendarReminderEvent[]>(() => {
     const list: CalendarReminderEvent[] = [];
     const today = new Date();
-    const ym = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
 
     for (const acc of accounts) {
       if (acc.type === "credit" && acc.due_day && !acc.archived) {
-        const dueISO = `${ym}-${String(acc.due_day).padStart(2, "0")}`;
+        const day = Math.min(acc.due_day, new Date(today.getFullYear(), today.getMonth()+1,0).getDate());
+        const due = new Date(today.getFullYear(), today.getMonth(), day);
+        if (localDateISO(due) < todayISO) {
+          const nextMonth = new Date(today.getFullYear(),today.getMonth()+1,1);
+          nextMonth.setDate(Math.min(acc.due_day,new Date(nextMonth.getFullYear(),nextMonth.getMonth()+1,0).getDate()));
+          due.setTime(nextMonth.getTime());
+        }
+        const dueISO = localDateISO(due);
         list.push({
-          uid: `due-${acc.id}-${ym}`,
+          uid: `due-${acc.id}-${dueISO}`,
           title: `${acc.name} ${lang === "en" ? "Payment Due" : "信用卡还款日"}`,
           description: `${acc.name} due day`,
           dateISO: dueISO,
@@ -281,10 +299,10 @@ export default function DashboardPage() {
       }
     }
 
-    const subs = detectSubscriptions(allExpenses);
+    const subs = upcomingSubscriptions(subscriptions, todayISO);
     for (const s of subs.slice(0, 5)) {
       list.push({
-        uid: `sub-${s.merchant_name}-${s.next_expected_date}`,
+        uid: `sub-${s.id}-${s.next_expected_date}`,
         title: `${s.merchant_name} ${lang === "en" ? "Renewal" : "订阅扣款"} (${formatMoney(s.average_amount, s.currency)})`,
         description: `Expected ${s.cadence} charge`,
         dateISO: s.next_expected_date,
@@ -306,7 +324,7 @@ export default function DashboardPage() {
     }
 
     return list.sort((a, b) => a.dateISO.localeCompare(b.dateISO)).slice(0, 6);
-  }, [accounts, allExpenses, lang]);
+  }, [accounts, allExpenses, lang, subscriptions, todayISO]);
 
   const latestDigest = useMemo(
     () => reports.find((r) => r.period_type === digestType) ?? null,
@@ -395,7 +413,7 @@ export default function DashboardPage() {
   ];
 
   // Clean empty state for first-time users: hide $0 budget forecast, reminders, and summary cards
-  if (allExpenses.length === 0) {
+  if (allExpenses.length === 0 && budgets.length === 0) {
     return (
       <div className="mx-auto max-w-xl py-8 space-y-6">
         <Card className="py-10">
@@ -421,6 +439,9 @@ export default function DashboardPage() {
                 onClick={() => void seedSampleExpenses()}
               >
                 {lang === "en" ? "Load Sample Data" : "加载示例账单体验"}
+              </Button>
+              <Button variant="outline" asChild className="rounded-xl text-xs">
+                <Link href="/settings#budgets">{lang === "en" ? "Set budget" : "设置预算"}</Link>
               </Button>
               <Button variant="ghost" asChild className="rounded-xl text-xs">
                 <Link href="/reconcile">
@@ -591,14 +612,14 @@ export default function DashboardPage() {
       </Card>
 
       {/* Predictive Budget Forecast + Safe Daily Spend */}
-      {totalForecast && (
+      {budgets.length > 0 ? (
         <Card className="border-border shadow-none py-4 gap-2">
           <CardHeader className="flex flex-row items-center justify-between pb-0">
             <CardTitle className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
               {lang === "en" ? "Budget Forecast & Safe Daily Spend" : "预算预测 · 今天还能花多少"}
             </CardTitle>
             <Link
-              href="/settings"
+              href="/settings#budgets"
               className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
             >
               <SlidersHorizontal className="h-3 w-3" />
@@ -606,10 +627,10 @@ export default function DashboardPage() {
             </Link>
           </CardHeader>
           <CardContent className="space-y-3">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
+            {totalForecast && <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div>
                 <p className="text-xs text-muted-foreground">
-                  {lang === "en" ? "Safe to spend today" : "今天建议额度"}
+                  {lang === "en" ? "Daily remaining allowance" : "今天建议额度"}
                 </p>
                 <p className="font-mono text-2xl font-bold text-emerald-600">
                   {formatMoney(totalForecast.safeDailySpendToday, primaryCurrency)}
@@ -645,7 +666,20 @@ export default function DashboardPage() {
                   </p>
                 )}
               </div>
-            </div>
+            </div>}
+            {totalForecast && (
+              <div className="grid grid-cols-2 gap-2 rounded-lg bg-secondary/50 p-3 text-xs">
+                <div>
+                  <p className="text-muted-foreground">{lang === "en" ? "Expected charges left this month" : "本月预计待扣固定支出"}</p>
+                  <p className="font-mono font-semibold">{formatMoney(totalForecast.upcomingReserved, primaryCurrency)}</p>
+                </div>
+                <div>
+                  <p className="text-muted-foreground">{lang === "en" ? "After reserving expected charges" : "预留扣款后剩余预算"}</p>
+                  <p className={cn("font-mono font-semibold", totalForecast.flexibleRemaining < 0 && "text-destructive")}>{formatMoney(totalForecast.flexibleRemaining, primaryCurrency)}</p>
+                </div>
+                <p className="col-span-2 text-muted-foreground">{lang === "en" ? "Estimates from recorded spending; not a bank balance." : "根据已有账目估算，并非银行账户余额。"}</p>
+              </div>
+            )}
 
             {budgets.map((b) => {
               const spent =
@@ -654,14 +688,14 @@ export default function DashboardPage() {
                   : Math.max(0, thisMonthByCategory.get(b.category) ?? 0);
               const limit =
                 b.category === "total"
-                  ? totalForecast.effectiveBudget
+                  ? (totalForecast?.effectiveBudget ?? b.monthly_limit)
                   : convertAmount(
                       b.monthly_limit,
                       b.currency,
                       primaryCurrency,
                       rates
                     );
-              const pct = limit > 0 ? Math.min(100, (spent / limit) * 100) : 0;
+              const pct = limit > 0 ? (spent / limit) * 100 : 0;
               const over = spent > limit;
               const warn = !over && pct >= 80;
               return (
@@ -696,12 +730,47 @@ export default function DashboardPage() {
                             ? "bg-amber-500"
                             : "bg-emerald-500"
                       )}
-                      style={{ width: `${pct}%` }}
+                      style={{ width: `${Math.min(100,pct)}%` }}
                     />
                   </div>
                 </div>
               );
             })}
+          </CardContent>
+        </Card>
+      ) : (
+        <Card className="shadow-none">
+          <CardContent className="flex items-center justify-between gap-3 py-3">
+            <div><p className="text-sm font-medium">{lang === "en" ? "Set a monthly budget" : "设置月度预算"}</p><p className="text-xs text-muted-foreground">{lang === "en" ? "Track category limits and daily allowance." : "跟踪分类限额与每日剩余额度。"}</p></div>
+            <Button variant="outline" size="sm" asChild><Link href="/settings#budgets">{lang === "en" ? "Set budget" : "设置预算"}</Link></Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {allExpenses.length > 0 && (
+        <Card className="shadow-none">
+          <CardHeader className="pb-1">
+            <CardTitle className="text-sm">{lang === "en" ? "Six-month spending trend" : "近六个月净支出趋势"}</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {trend.change !== null && (
+              <p className="text-xs text-muted-foreground">
+                {lang === "en" ? `Days 1–${trend.cutoff} vs last month: ` : `与上月同为 1–${trend.cutoff} 日相比：`}
+                <span className={cn("font-semibold",trend.change > 0 ? "text-amber-600" : "text-emerald-600")}>{trend.change > 0 ? "+" : ""}{trend.change}%</span>
+              </p>
+            )}
+            <div className="h-44 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={trend.months} margin={{left:0,right:8}}>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                  <XAxis dataKey="month" tickFormatter={v => String(v).slice(5)} fontSize={11} />
+                  <YAxis width={50} fontSize={10} />
+                  <Tooltip labelFormatter={v => String(v)} formatter={v => formatMoney(Number(v),primaryCurrency)} />
+                  <Bar dataKey="net" name={lang === "en" ? "Net spending" : "净支出"} radius={[4,4,0,0]} fill="#6366f1" />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+            <p className="text-xs text-muted-foreground">{lang === "en" ? "Current month is partial; refunds deducted, future entries excluded." : "本月为截至今日的部分月份；已扣减退款，排除未来账目。"}</p>
           </CardContent>
         </Card>
       )}

@@ -5,6 +5,8 @@ export interface BudgetForecast {
   spentSoFar: number;
   projectedMonthEnd: number;
   remainingBudget: number;
+  upcomingReserved: number;
+  flexibleRemaining: number;
   safeDailySpendToday: number;
   riskLevel: "low" | "medium" | "high";
   overBy: number;
@@ -14,8 +16,8 @@ export interface BudgetForecast {
 
 /**
  * Predictive budget forecast & "How much can I spend today?" calculation:
- * - Projected month-end: P = S / (d + 0.2) * D (0.2 smooths day-1 spikes)
- * - Weekend-weighted safe daily spend: weekdays = R/rem, weekends slightly higher weight
+ * - Projected month-end: elapsed-day run rate, bounded below by actuals + expected charges
+ * - Remaining daily allowance distributes unreserved funds across remaining days
  * - Optional rollover adds unspent balance from previous month
  */
 export function computeBudgetForecast(params: {
@@ -23,6 +25,7 @@ export function computeBudgetForecast(params: {
   spentThisMonth: number;
   previousMonthSpent?: number;
   rolloverEnabled?: boolean;
+  upcomingCharges?: number;
   now?: Date;
 }): BudgetForecast {
   const now = params.now ?? new Date();
@@ -40,17 +43,13 @@ export function computeBudgetForecast(params: {
   const effectiveBudget = Number((params.monthlyLimit + rolloverCarry).toFixed(2));
   const spentSoFar = Math.max(0, Number(params.spentThisMonth.toFixed(2)));
   const projectedMonthEnd = Number(
-    ((spentSoFar / (daysElapsed + 0.2)) * daysInMonth).toFixed(2)
+    Math.max(spentSoFar, spentSoFar / daysElapsed * daysInMonth, spentSoFar + (params.upcomingCharges ?? 0)).toFixed(2)
   );
   const remainingBudget = Number((effectiveBudget - spentSoFar).toFixed(2));
 
-  const dayOfWeek = now.getDay();
-  const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-  const weekendWeight = 1.2;
-  const baseDaily = Math.max(0, remainingBudget) / daysRemaining;
-  const safeDailySpendToday = Number(
-    (isWeekend ? baseDaily * weekendWeight : baseDaily).toFixed(2)
-  );
+  const upcomingReserved = Math.max(0, Number((params.upcomingCharges ?? 0).toFixed(2)));
+  const flexibleRemaining = Number((remainingBudget - upcomingReserved).toFixed(2));
+  const safeDailySpendToday = Math.floor(Math.max(0, flexibleRemaining) * 100 / daysRemaining) / 100;
 
   const ratio = effectiveBudget > 0 ? projectedMonthEnd / effectiveBudget : 0;
   const riskLevel: "low" | "medium" | "high" =
@@ -64,6 +63,8 @@ export function computeBudgetForecast(params: {
     spentSoFar,
     projectedMonthEnd,
     remainingBudget,
+    upcomingReserved,
+    flexibleRemaining,
     safeDailySpendToday,
     riskLevel,
     overBy,

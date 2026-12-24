@@ -574,7 +574,8 @@ export async function localSaveBudget(
   currency: Currency,
   rollover = false
 ): Promise<void> {
-  if (monthlyLimit <= 0) {
+  if (!Number.isFinite(monthlyLimit) || monthlyLimit < 0) throw new Error("Invalid budget limit");
+  if (monthlyLimit === 0) {
     await db.budgets.delete(category);
     return;
   }
