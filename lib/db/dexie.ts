@@ -3,6 +3,7 @@
 import { attachReceiptMetadata, canAttachReceipt } from "@/lib/receipt-evidence";
 import { INCOME_CATEGORIES, normalizeCategoryId, validateConfirmedTransfer } from "@/lib/income";
 import Dexie, { type Table } from "dexie";
+import type { MetaBase, MetaConflict } from "@/lib/db/meta-model";
 import { allocateAmount, createFxSnapshot } from "@/lib/ledger-money";
 import { getCachedExchangeRates, getPrimaryCurrency } from "@/lib/exchange-rates";
 import type {
@@ -86,6 +87,9 @@ class ReceiptTrackerDB extends Dexie {
   extraction_cache!: Table<ExtractionCacheEntry, string>;
   monthly_closures!: Table<MonthlyClosure, string>;
   sync_conflicts!: Table<SyncConflict, string>;
+  sync_meta_base!: Table<MetaBase, string>;
+  sync_meta_conflicts!: Table<MetaConflict, string>;
+  sync_state!: Table<{key:string;value:string},string>;
 
   constructor() {
     super("ReceiptTrackerLocalDB");
@@ -148,6 +152,7 @@ class ReceiptTrackerDB extends Dexie {
       monthly_closures: "month, closed_at",
       sync_conflicts: "id, expense_id, detected_at",
     });
+    this.version(4).stores({sync_meta_base:"key, owner_id, kind",sync_meta_conflicts:"key, owner_id, kind",sync_state:"key"});
   }
 }
 
@@ -158,7 +163,7 @@ export const db = new ReceiptTrackerDB();
  */
 export async function ensureSeedData(): Promise<void> {
   const accCount = await db.accounts.count();
-  if (accCount === 0) {
+  if (accCount === 0 && !(await db.sync_meta_base.where("kind").equals("accounts").count())) {
     const now = new Date().toISOString();
     await db.accounts.bulkPut(
       DEFAULT_ACCOUNTS.map((a) => ({ ...a, created_at: now }))
@@ -166,11 +171,12 @@ export async function ensureSeedData(): Promise<void> {
   }
 
   const catCount = await db.categories.count();
-  if (catCount === 0) {
+  if (catCount === 0 && !(await db.sync_meta_base.where("kind").equals("categories").count())) {
     await db.categories.bulkPut(BUILTIN_CATEGORIES);
   }
   const missingIncome = await db.categories.bulkGet(INCOME_CATEGORIES.map(c=>c.id));
-  const missing = INCOME_CATEGORIES.filter((_, i)=>!missingIncome[i]);
+  const deletedIncome=new Set((await db.sync_meta_base.where("kind").equals("categories").filter(b=>b.payload===null).toArray()).map(b=>b.record_id));
+  const missing = INCOME_CATEGORIES.filter((c, i)=>!missingIncome[i]&&!deletedIncome.has(c.id));
   if (missing.length) await db.categories.bulkPut(missing);
 }
 
@@ -264,10 +270,13 @@ export async function getLocalImageBlob(
  * Deletes orphaned image blobs not referenced by any active expense.
  */
 export async function cleanupOrphanImages(): Promise<number> {
+  return db.transaction("rw",db.expenses,db.receipt_images,db.sync_conflicts,async()=>{
   const allExpenses = await db.expenses.toArray();
   const usedIds = new Set(
     allExpenses.map((e) => e.local_image_id).filter(Boolean) as string[]
   );
+  const conflicts=await db.sync_conflicts.toArray();
+  for(const conflict of conflicts)for(const snapshot of [conflict.local_snapshot,conflict.remote_snapshot])if(snapshot.local_image_id)usedIds.add(snapshot.local_image_id);
   const allImages = await db.receipt_images.toArray();
   const orphanIds = allImages
     .filter((img) => !usedIds.has(img.id))
@@ -277,6 +286,7 @@ export async function cleanupOrphanImages(): Promise<number> {
     await db.receipt_images.bulkDelete(orphanIds);
   }
   return orphanIds.length;
+  });
 }
 
 function currentFxSnapshot(amount: number, currency: Currency) {
@@ -369,7 +379,7 @@ export async function localCreateExpense(
     match_status: input.match_status || "unmatched",
     import_batch_id: input.import_batch_id ?? null,
     is_warranty: Boolean(input.is_warranty),
-    warranty_months: input.warranty_months ?? (input.is_warranty ? 12 : 0),
+    warranty_months: input.warranty_months ?? 0,
     is_recurring: Boolean(input.is_recurring),
     status: input.status,
     sync_status: syncStatus,
@@ -459,7 +469,7 @@ export async function localCreateBatchExpenses(
     match_status: input.match_status || "unmatched",
     import_batch_id: input.import_batch_id ?? null,
     is_warranty: Boolean(input.is_warranty),
-    warranty_months: input.warranty_months ?? (input.is_warranty ? 12 : 0),
+    warranty_months: input.warranty_months ?? 0,
     is_recurring: Boolean(input.is_recurring),
     status: input.status,
     sync_status: syncStatus,
@@ -492,6 +502,7 @@ export async function localUpdateExpense(
   updates: Partial<ExpenseInput>,
   cloudSyncEnabled = false
 ): Promise<Expense | null> {
+  return db.transaction("rw",db.expenses,db.sync_queue,async()=>{
   const existing = await db.expenses.get(id);
   if (!existing) return null;
 
@@ -508,13 +519,12 @@ export async function localUpdateExpense(
     category_id: normalizeCategoryId(updates.type ?? existing.type, updates.category ?? existing.category,
       updates.category_id ?? (updates.category && updates.category !== existing.category ? undefined : existing.category_id)),
     version: (existing.version ?? 1) + 1,
-    sync_status: existing.sync_status === "pending_extract" && updates.status !== "confirmed" ? "pending_extract" : (cloudSyncEnabled || existing.sync_status === "synced" ? "pending" : "local_only"),
+    sync_status: existing.sync_status === "pending_extract" && updates.status !== "confirmed" ? "pending_extract" : (cloudSyncEnabled || existing.sync_base_version !== undefined || existing.sync_status === "synced" || existing.sync_status === "pending" ? "pending" : "local_only"),
     updated_at: now,
   };
 
-  await db.transaction("rw", db.expenses, db.sync_queue, async () => {
     await db.expenses.put(updated);
-    if (cloudSyncEnabled) {
+    if (updated.sync_status==="pending") {
       await db.sync_queue.add({
         entity_type: "expense",
         entity_id: id,
@@ -523,18 +533,14 @@ export async function localUpdateExpense(
         retries: 0,
       });
     }
-  });
-
   return updated;
+  });
 }
 
 export async function localDeleteExpense(
   id: string,
   cloudSyncEnabled = false
 ): Promise<void> {
-  const existing = await db.expenses.get(id);
-  if (!existing) return;
-
   const now = new Date().toISOString();
   await db.transaction(
     "rw",
@@ -542,9 +548,10 @@ export async function localDeleteExpense(
     db.receipt_images,
     db.sync_queue,
     async () => {
+      const existing=await db.expenses.get(id);if(!existing)return;
       // Always write a soft-delete tombstone if this record was ever synced to cloud,
       // even if cloudSyncEnabled is temporarily turned off (prevents resurrection on re-enable).
-      if (existing.sync_status === "synced" || (cloudSyncEnabled && existing.user_id !== "local")) {
+      if (existing.sync_base_version !== undefined || existing.sync_status === "synced" || existing.sync_status === "pending" || (cloudSyncEnabled && existing.ledger_id !== "sandbox")) {
         await db.expenses.update(id, {
           is_deleted: true,
           sync_status: "pending",
@@ -598,5 +605,6 @@ export async function localSaveBudget(
 export async function localClearAllData(): Promise<void> {
   await db.delete();
   await db.open();
+  if(typeof window!=="undefined"){for(const key of Object.keys(localStorage))if(key.startsWith("rt_last_synced_at_v4:"))localStorage.removeItem(key);}
   await ensureSeedData();
 }

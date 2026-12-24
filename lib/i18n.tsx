@@ -33,6 +33,9 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
       setLangState(saved);
       document.documentElement.lang = saved === "en" ? "en" : "zh-CN";
     }
+    const refresh=()=>{const next=localStorage.getItem(STORAGE_KEY)==="en"?"en":"zh";setLangState(next);document.documentElement.lang=next==="en"?"en":"zh-CN";};
+    window.addEventListener("rt-settings-changed",refresh);
+    return()=>window.removeEventListener("rt-settings-changed",refresh);
   }, []);
 
   const setLang = (next: Lang) => {

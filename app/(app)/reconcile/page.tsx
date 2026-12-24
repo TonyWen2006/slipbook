@@ -430,6 +430,7 @@ export default function ReconcilePage() {
   };
 
   const handleCloseMonth = async () => {
+    if (activeLedgerId === "sandbox") return;
     const rec = buildMonthlyClosureRecord(summary);
     await db.monthly_closures.put(rec);
     markTaskDone("first_month_close");
@@ -602,6 +603,7 @@ export default function ReconcilePage() {
             <Button
               size="sm"
               onClick={() => void handleCloseMonth()}
+              disabled={activeLedgerId === "sandbox"}
               className="h-8 gap-1.5 text-xs"
             >
               <Lock className="h-3.5 w-3.5" />

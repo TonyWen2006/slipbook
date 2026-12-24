@@ -271,6 +271,7 @@ export default function DashboardPage() {
   );
 
   const handleGenerateDigest = async () => {
+    if (activeLedgerId === "sandbox") return;
     if (!isOnline || allExpenses.length === 0) return;
     setGeneratingDigest(true);
     setDigestError(null);
@@ -801,7 +802,7 @@ export default function DashboardPage() {
               size="sm"
               variant="outline"
               onClick={() => void handleGenerateDigest()}
-              disabled={generatingDigest || !isOnline}
+              disabled={generatingDigest || !isOnline || activeLedgerId === "sandbox"}
               className="h-7 gap-1 rounded-full text-xs"
             >
               {generatingDigest && <Loader2 className="h-3 w-3 animate-spin" />}

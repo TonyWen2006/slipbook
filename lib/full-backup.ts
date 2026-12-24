@@ -439,6 +439,7 @@ export async function restoreFullArchive(
       ? remappedImageIds.get(exp.local_image_id) ?? exp.local_image_id
       : null,
     sync_status: (cloudSyncEnabled ? "pending" : "local_only") as Expense["sync_status"],
+    sync_base_version:undefined,sync_base_updated_at:undefined,
     is_deleted: false,
   }));
 
@@ -447,9 +448,14 @@ export async function restoreFullArchive(
   const tables = [db.expenses, db.receipt_images, db.accounts, db.categories,
     db.rules, db.budgets, db.statement_txns, db.monthly_closures, db.sync_conflicts,
     db.extraction_cache, db.reports, db.sync_queue];
-  await db.transaction("rw", tables, async () => {
+  await db.transaction("rw", [...tables,db.sync_meta_base,db.sync_meta_conflicts,db.sync_state], async () => {
     const otherOwners = await db.expenses.filter(exp => exp.user_id !== "local" && exp.user_id !== ownerId).count();
     if (otherOwners) throw new Error("Restore requires a browser profile with no other account's records.");
+    const bound=await db.sync_state.get("device-owner");
+    if(bound&&bound.value!==ownerId)throw new Error("Restore requires the original cloud account in this browser.");
+    // Restore is local recovery, not a cloud deletion instruction. Reconcile from a fresh server base.
+    await db.sync_meta_base.clear();await db.sync_meta_conflicts.clear();
+    await db.sync_state.filter(r=>r.key.startsWith("expense-cursor:")).delete();
     if (mode === "replace") await Promise.all(tables.map((table) => table.clear()));
     await db.receipt_images.bulkPut(stagedImages);
     if (mode === "replace") {

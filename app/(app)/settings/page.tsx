@@ -1,5 +1,7 @@
 "use client";
 
+import { resolveMetadataConflict } from "@/lib/db/meta-sync";
+import type { MetaConflict } from "@/lib/db/meta-model";
 import { convertAmount } from "@/lib/exchange-rates";
 import { IncomeCategorySettings } from "@/components/expenses/IncomeCategorySettings";
 import { reportingAmount } from "@/lib/ledger-money";
@@ -118,6 +120,7 @@ export default function SettingsPage() {
     isOfflineFx,
     syncing,
     lastSyncedAt,
+    syncError,
     triggerSync,
     refreshRates,
     activeLedgerId,
@@ -144,6 +147,7 @@ export default function SettingsPage() {
     useLiveQuery(() => db.rules.orderBy("priority").toArray(), []) ?? EMPTY_QUERY_ROWS;
   const syncConflicts =
     useLiveQuery(() => db.sync_conflicts.filter((c) => c.remote_snapshot.user_id === userId).toArray(), [userId]) ?? EMPTY_QUERY_ROWS;
+  const metaConflicts=useLiveQuery(()=>db.sync_meta_conflicts.where("owner_id").equals(userId).toArray(),[userId])??EMPTY_QUERY_ROWS;
 
   const [storageEst, setStorageEst] = useState<{
     usageMB: number;
@@ -306,13 +310,9 @@ export default function SettingsPage() {
   const handleManualSync = async () => {
     setSyncMessage(null);
     const res = await triggerSync();
-    setSyncMessage(
-      res.error
-        ? `Error: ${res.error}`
-        : lang === "en"
-          ? `Synced: ↑${res.pushed} pushed, ↓${res.pulled} pulled`
-          : `同步完成：上传 ${res.pushed} 条，拉取 ${res.pulled} 条`
-    );
+    setSyncMessage(res.error?res.error:lang==="en"
+      ? `Transactions: ${res.pushed} up / ${res.pulled} down; metadata: ${res.metadataPushed??0} up / ${res.metadataPulled??0} down; conflicts: ${res.conflicts+(res.metadataConflicts??0)}; receipts cached: ${res.imagesCached??0}.`
+      : `账单上传 ${res.pushed} / 下载 ${res.pulled}；设置及流水上传 ${res.metadataPushed??0} / 下载 ${res.metadataPulled??0}；待处理冲突 ${res.conflicts+(res.metadataConflicts??0)}；缓存凭证 ${res.imagesCached??0} 张。`);
   };
 
   const handleCleanupOrphans = async () => {
@@ -369,12 +369,13 @@ export default function SettingsPage() {
 
   const handleConfirmRestore = async (mode: "merge" | "replace") => {
     if (!pendingArchive) return;
-    if (!pendingArchive.checksumValid) return;
+    if (!pendingArchive.checksumValid || syncing) return;
     try {
+      setCloudSyncEnabled(false);
       const summary = await restoreFullArchive(
         pendingArchive,
         mode,
-        cloudSyncEnabled,
+        false,
         userId
       );
       setPendingArchive(null);
@@ -388,33 +389,41 @@ export default function SettingsPage() {
     }
   };
 
-  const handleResolveConflict = async (
-    conflictId: string,
-    choice: "local" | "remote"
-  ) => {
-    const c = syncConflicts.find((x) => x.id === conflictId);
-    if (!c) return;
-    if (choice === "remote") {
-      await db.expenses.put({ ...c.remote_snapshot, sync_status: "synced" });
-    } else {
-      await db.expenses.put({
-        ...c.local_snapshot,
-        version: Math.max(c.local_snapshot.version ?? 1, c.remote_snapshot.version ?? 1) + 1,
-        sync_base_version: c.remote_snapshot.version,
-        sync_base_updated_at: c.remote_snapshot.updated_at,
-        user_id: c.remote_snapshot.user_id,
-        sync_status: "pending",
-        updated_at: new Date().toISOString(),
+  const handleResolveConflict = async (conflictId:string,choice:"local"|"remote")=>{
+    const c=syncConflicts.find(x=>x.id===conflictId);if(!c)return;
+    try{
+      await db.transaction("rw",db.expenses,db.sync_conflicts,db.sync_queue,async()=>{
+        const fresh=await db.sync_conflicts.get(conflictId),current=await db.expenses.get(c.expense_id);
+        if(!fresh||!current||fresh.remote_snapshot.user_id!==userId||fresh.remote_snapshot.version!==c.remote_snapshot.version||fresh.remote_snapshot.updated_at!==c.remote_snapshot.updated_at)throw new Error("Conflict changed; review again.");
+        if(current.version!==c.local_snapshot.version||current.updated_at!==c.local_snapshot.updated_at){
+          await db.sync_conflicts.put({...fresh,local_snapshot:current});
+          return;
+        }
+        if(choice==="remote"){
+          if(fresh.remote_snapshot.is_deleted)await db.expenses.delete(current.id);
+          else await db.expenses.put({...fresh.remote_snapshot,sync_status:"synced"});
+          await db.sync_queue.where("entity_id").equals(current.id).delete();
+        }else{
+          await db.expenses.put({...current,version:Math.max(current.version??1,fresh.remote_snapshot.version??1)+1,sync_base_version:fresh.remote_snapshot.version,sync_base_updated_at:fresh.remote_snapshot.updated_at,user_id:userId,sync_status:"pending",updated_at:new Date().toISOString()});
+        }
+        await db.sync_conflicts.delete(conflictId);
       });
-    }
-    await db.sync_conflicts.delete(conflictId);
+      if(cloudSyncEnabled)void triggerSync(false);
+    }catch(error){setSyncMessage(error instanceof Error?error.message:"Conflict resolution failed.");}
+  };
+  const handleResolveMeta=async(conflict:MetaConflict,choice:"local"|"remote")=>{
+    try{await resolveMetadataConflict(userId,conflict,choice);if(cloudSyncEnabled)void triggerSync(false);}
+    catch(error){setSyncMessage(error instanceof Error?error.message:"Metadata conflict resolution failed.");}
   };
 
   const handleSafeClearLocal = async () => {
-    if (resetConfirmInput.trim() !== "DELETE") return;
+    if (resetConfirmInput.trim() !== "DELETE" || syncing) return;
     try {
       if (await db.expenses.filter(e => e.user_id !== "local" && e.user_id !== userId).count()) throw new Error("Other account records exist in this browser. Reset blocked.");
+      const bound = await db.sync_state.get("device-owner");
+      if(bound && bound.value !== userId) throw new Error("Sign in to the original cloud account before resetting this ledger.");
       if (expenses.length > 0) await exportFullArchiveZip(userId);
+      setCloudSyncEnabled(false);
       await localClearAllData();
     } catch (error) {
       setRestoreNotice(error instanceof Error ? error.message : "Local reset failed.");
@@ -1016,7 +1025,8 @@ export default function SettingsPage() {
                   </Button>
                 </div>
               )}
-              {syncMessage && <p className="text-xs text-muted-foreground">{syncMessage}</p>}
+              {(syncMessage||syncError)&&<p className="text-xs text-muted-foreground">{syncMessage??syncError}</p>}
+              <p className="text-xs text-muted-foreground">{lang==="en"?"Cloud sync includes ledger, accounts, categories, budgets, rules, statements, reports, monthly summaries and receipt images. Use a separate browser profile for another account.":"云同步涵盖账单、账户、分类、预算、规则、流水、报告、月结及凭证。换用其他账号时请使用独立浏览器配置。"} </p>
             </div>
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-secondary/40 p-3 text-xs">
@@ -1034,6 +1044,15 @@ export default function SettingsPage() {
             </div>
           )}
 
+          {metaConflicts.length>0&&<div className="rounded-xl border border-amber-300 p-3 space-y-2 text-xs">
+            <p className="font-semibold">{lang==="en"?"Settings and statement conflicts":"设置与流水同步冲突"} ({metaConflicts.length})</p>
+            {metaConflicts.map(c=><div key={c.key} className="rounded-lg border p-2.5 space-y-2">
+              <p className="font-medium">{c.kind} · {c.record_id}</p>
+              <details><summary>{lang==="en"?"Compare local and cloud":"比较本地与云端"}</summary><div className="grid gap-2 sm:grid-cols-2"><div><p>{lang==="en"?"Local":"本地"}</p><pre className="whitespace-pre-wrap break-all max-h-40 overflow-auto">{c.local_payload===null?(lang==="en"?"Deleted":"已删除"):JSON.stringify(c.local_payload,null,2)}</pre></div><div><p>{lang==="en"?"Cloud":"云端"}</p><pre className="whitespace-pre-wrap break-all max-h-40 overflow-auto">{c.remote.payload===null?(lang==="en"?"Deleted":"已删除"):JSON.stringify(c.remote.payload,null,2)}</pre></div></div></details>
+              <div className="flex gap-2"><Button variant="outline" size="sm" disabled={syncing} onClick={()=>void handleResolveMeta(c,"local")}>{lang==="en"?"Keep local":"保留本地"}</Button><Button variant="outline" size="sm" disabled={syncing} onClick={()=>void handleResolveMeta(c,"remote")}>{lang==="en"?"Use cloud":"使用云端"}</Button></div>
+            </div>)}
+          </div>}
+
           {syncConflicts.length > 0 && (
             <div className="rounded-xl border border-amber-300 bg-amber-50/50 p-3 space-y-2 text-xs">
               <p className="font-semibold text-amber-900">
@@ -1050,14 +1069,15 @@ export default function SettingsPage() {
                     <p className="font-medium">
                       {c.local_snapshot.merchant_name} ({formatMoney(c.local_snapshot.total_amount, c.local_snapshot.currency)})
                       {" vs "}
-                      {c.remote_snapshot.merchant_name} ({formatMoney(c.remote_snapshot.total_amount, c.remote_snapshot.currency)})
+                      {c.remote_snapshot.is_deleted?(lang==="en"?"Deleted in cloud":"云端已删除"):`${c.remote_snapshot.merchant_name} (${formatMoney(c.remote_snapshot.total_amount,c.remote_snapshot.currency)})`}
                     </p>
-                    <p className="text-muted-foreground">{c.reason}</p>
+                    <p className="text-muted-foreground">{c.reason}</p><details><summary>{lang==="en"?"Compare fields":"查看字段差异"}</summary><div className="grid gap-2 sm:grid-cols-2"><pre className="whitespace-pre-wrap break-all max-h-40 overflow-auto">{JSON.stringify(c.local_snapshot,null,2)}</pre><pre className="whitespace-pre-wrap break-all max-h-40 overflow-auto">{JSON.stringify(c.remote_snapshot,null,2)}</pre></div></details>
                   </div>
                   <div className="flex gap-1.5">
                     <Button
                       size="sm"
                       variant="outline"
+                      disabled={syncing}
                       onClick={() => void handleResolveConflict(c.id, "local")}
                       className="h-7 text-xs"
                     >
@@ -1066,6 +1086,7 @@ export default function SettingsPage() {
                     <Button
                       size="sm"
                       variant="outline"
+                      disabled={syncing}
                       onClick={() => void handleResolveConflict(c.id, "remote")}
                       className="h-7 text-xs"
                     >
@@ -1161,7 +1182,7 @@ export default function SettingsPage() {
               <div className="flex flex-wrap gap-2">
                 <Button
                   size="sm"
-                  disabled={!pendingArchive.checksumValid}
+                  disabled={!pendingArchive.checksumValid || syncing}
                   onClick={() => void handleConfirmRestore("merge")}
                   className="h-7 text-xs"
                 >
@@ -1172,7 +1193,7 @@ export default function SettingsPage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={!pendingArchive.checksumValid || pendingArchive.invalidRowsSkipped > 0}
+                  disabled={!pendingArchive.checksumValid || pendingArchive.invalidRowsSkipped > 0 || syncing}
                   onClick={() => void handleConfirmRestore("replace")}
                   className="h-7 text-xs text-destructive border-destructive/30"
                 >
@@ -1291,7 +1312,7 @@ export default function SettingsPage() {
                       <Button
                         size="sm"
                         variant="destructive"
-                        disabled={resetConfirmInput.trim() !== "DELETE"}
+                        disabled={resetConfirmInput.trim() !== "DELETE" || syncing}
                         onClick={() => void handleSafeClearLocal()}
                         className="h-8 text-xs"
                       >

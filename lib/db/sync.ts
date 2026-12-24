@@ -2,11 +2,17 @@
 
 import { db, getLocalImageBlob } from "@/lib/db/dexie";
 import {
+  acknowledgeExpense,
+  sameExpenseContent,
   canPushAgainstRemote,
   fromRemoteExpense,
   resolveSyncMerge,
   toRemoteExpense,
+  type RemoteExpenseRow,
 } from "@/lib/db/sync-mapper";
+import { bindSyncDevice, assertSyncOwner, syncMetadata } from "@/lib/db/meta-sync";
+import { computeBlobSha256 } from "@/lib/duplicate-detection";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { fetchAiEndpoint } from "@/lib/api-client";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import { resolveStatementAccount, resolveTransferAccounts } from "@/lib/statement-flow";
@@ -16,50 +22,22 @@ import { getTodayISO } from "@/lib/types/expense";
 import { createFxSnapshot } from "@/lib/ledger-money";
 import { getCachedExchangeRates, getPrimaryCurrency } from "@/lib/exchange-rates";
 
-const LAST_SYNCED_KEY = "rt_last_synced_at_v2";
-const LAST_SYNCED_CURSOR_KEY = "rt_last_synced_cursor_v3";
+const LAST_SYNCED_KEY = "rt_last_synced_at_v4";
 const RECEIPT_BUCKET = "receipts";
 const PULL_PAGE_SIZE = 500;
-
-interface SyncCursor {
-  updated_at: string;
-  id: string;
+interface SyncCursor { updated_at: string; id: string; full_at?: number; }
+const cursorKey=(owner:string)=>"expense-cursor:"+owner;
+async function readCursor(owner:string):Promise<SyncCursor|null>{
+  try{const item=await db.sync_state.get(cursorKey(owner));return item?JSON.parse(item.value):null;}catch{return null;}
 }
-
-function getSyncCursor(userId: string): SyncCursor | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = localStorage.getItem(`${LAST_SYNCED_CURSOR_KEY}:${userId}`);
-    if (raw) {
-      const parsed = JSON.parse(raw) as SyncCursor;
-      if (parsed?.updated_at && parsed?.id) return parsed;
-    }
-  } catch {
-    // ignore
-  }
-
-  return null;
-}
-
-function saveSyncCursor(userId: string, cursor: SyncCursor): void {
-  if (typeof window === "undefined") return;
-  localStorage.setItem(`${LAST_SYNCED_CURSOR_KEY}:${userId}`, JSON.stringify(cursor));
-  localStorage.setItem(LAST_SYNCED_KEY, cursor.updated_at);
-}
-
 export interface SyncResult {
-  pushed: number;
-  pulled: number;
-  conflicts: number;
-  extractedOffline: number;
-  error?: string;
+  pushed:number;pulled:number;conflicts:number;extractedOffline:number;
+  metadataPushed?:number;metadataPulled?:number;metadataConflicts?:number;imagesCached?:number;error?:string;
 }
-
-export function getLastSyncedAt(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem(LAST_SYNCED_KEY);
+export function getLastSyncedAt(owner="local"):string|null{
+  if(typeof window==="undefined"||owner==="local")return null;
+  return localStorage.getItem(LAST_SYNCED_KEY+":"+owner);
 }
-
 export async function processOfflineExtractions(userId = "local", ledgerId = "local-default"): Promise<number> {
   if (typeof navigator !== "undefined" && !navigator.onLine) return 0;
 
@@ -129,184 +107,224 @@ export async function processOfflineExtractions(userId = "local", ledgerId = "lo
   return count;
 }
 
-/**
- * Two-way incremental sync with Supabase:
- * - Preserves ALL v2 ledger fields via toRemoteExpense / fromRemoteExpense
- * - Deletes sync_queue items only after individual success (never unconditional clear)
- * - Advances cursor using MAX server updated_at (immune to client clock skew)
- */
-let syncInFlight: Promise<SyncResult> | null = null;
-export function syncWithSupabase(): Promise<SyncResult> {
-  if (!syncInFlight) syncInFlight = performSync().finally(() => { syncInFlight = null; });
-  return syncInFlight;
+/** A single sync per browser profile, including multiple tabs where Web Locks exists. */
+let syncInFlight:Promise<SyncResult>|null=null;
+const emptyResult=():SyncResult=>({pushed:0,pulled:0,conflicts:0,extractedOffline:0});
+export function syncWithSupabase(extractOffline=true):Promise<SyncResult>{
+  if(!syncInFlight){
+    const run=()=>performSync(extractOffline);
+    syncInFlight=(typeof navigator!=="undefined"&&navigator.locks
+      ?Promise.resolve(navigator.locks.request("slipbook-cloud-sync",{ifAvailable:true},lock=>lock?run():Promise.resolve({...emptyResult(),error:"Sync is running in another tab."})))
+      :run()).finally(()=>{syncInFlight=null;});
+  }
+  return syncInFlight!;
+}
+function syncEnabled(owner:string){
+  return localStorage.getItem("rt_cloud_sync_enabled_v2:"+owner)==="true";
+}
+async function requireActive(owner:string){
+  await assertSyncOwner(owner);if(!syncEnabled(owner))throw new Error("Cloud sync was paused.");
+}
+export function eligibleExpense(exp:Expense,owner:string):boolean{
+  return exp.ledger_id!=="sandbox"&&(exp.user_id===owner||exp.user_id==="local")&&
+    (exp.sync_status==="pending"||exp.sync_status==="local_only")&&
+    (exp.status==="confirmed"||Boolean(exp.account_id)||Boolean(exp.is_deleted))&&
+    /^\d{4}-\d{2}-\d{2}$/.test(exp.transaction_date)&&Number.isFinite(exp.total_amount)&&exp.total_amount>=0;
+}
+const message=(err:unknown)=>err instanceof Error?err.message:"Sync failed";
+async function recordConflict(exp:Expense,remote:Expense,reason:string){
+  await db.transaction("rw",db.expenses,db.sync_conflicts,async()=>{
+    const current=await db.expenses.get(exp.id);
+    if(current&&(current.user_id===remote.user_id||current.user_id==="local")){
+      await db.sync_conflicts.put({id:"conflict-"+current.id,expense_id:current.id,local_snapshot:current,remote_snapshot:remote,reason,detected_at:new Date().toISOString()});
+    }
+  });
+}
+async function acknowledge(sent:Expense,row:RemoteExpenseRow,uploaded=false){
+  const saved=fromRemoteExpense(row,sent);
+  if(uploaded)saved.local_image_id=sent.local_image_id;
+  await db.transaction("rw",db.expenses,db.sync_queue,db.sync_conflicts,async()=>{
+    const current=await db.expenses.get(sent.id);if(!current)return;
+    const next=acknowledgeExpense(current,sent,saved);
+    if(next===null)await db.expenses.delete(sent.id);else await db.expenses.put(next);
+    if(next===null||next.sync_status==="synced"){
+      await db.sync_queue.where("entity_id").equals(sent.id).delete();
+      await db.sync_conflicts.delete("conflict-"+sent.id);
+    }
+  });
 }
 
-async function performSync(): Promise<SyncResult> {
-  let extractedOffline = 0;
-
-  if (!isSupabaseConfigured()) {
-    return { pushed: 0, pulled: 0, conflicts: 0, extractedOffline };
+async function pushExpenses(supabase:SupabaseClient,owner:string,result:SyncResult,errors:string[]){
+  const rows=await db.expenses.filter(e=>eligibleExpense(e,owner)).toArray();
+  const conflicted=new Set((await db.sync_conflicts.toArray()).map(c=>c.expense_id));
+  const candidates=rows.filter(e=>!conflicted.has(e.id));
+  const remoteMap=new Map<string,RemoteExpenseRow>();
+  // One remote lookup per chunk, rather than one lookup for every pending record.
+  for(let i=0;i<candidates.length;i+=100){
+    await requireActive(owner);
+    const {data,error}=await supabase.from("expenses").select("*").eq("user_id",owner).in("id",candidates.slice(i,i+100).map(e=>e.id));
+    if(error)throw new Error(error.message);
+    for(const row of data??[])remoteMap.set(row.id,row as RemoteExpenseRow);
   }
-  if (typeof navigator !== "undefined" && !navigator.onLine) {
-    return { pushed: 0, pulled: 0, conflicts: 0, extractedOffline };
-  }
-
-  const supabase = createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return { pushed: 0, pulled: 0, conflicts: 0, extractedOffline };
-  }
-
-  extractedOffline = await processOfflineExtractions(user.id);
-  let pushed = 0;
-  let pulled = 0;
-  let conflicts = 0;
-
-  try {
-    const recordConflict = async (local: Expense, remote: Expense, reason: string) => {
-      await db.sync_conflicts.put({ id: `conflict-${local.id}`, expense_id: local.id,
-        local_snapshot: local, remote_snapshot: remote, reason, detected_at: new Date().toISOString() });
-      conflicts++;
-    };
-    // Check server state BEFORE any mutation. Conditional version + timestamp
-    // update prevents races with another device between read and write.
-    const toPush = await db.expenses.filter((e) =>
-      (e.ledger_id ?? "local-default") !== "sandbox" &&
-      (e.user_id === user.id || e.user_id === "local") &&
-      (e.sync_status === "pending" || e.sync_status === "local_only") &&
-      e.status === "confirmed"
-    ).toArray();
-    for (const exp of toPush) {
-      if (await db.sync_conflicts.get(`conflict-${exp.id}`)) continue;
-      const { data: remoteRow, error: readError } = await supabase.from("expenses").select("*").eq("id", exp.id).eq("user_id", user.id).maybeSingle();
-      if (readError) throw new Error(readError.message);
-      if (remoteRow) {
-        const remote = fromRemoteExpense(remoteRow, exp);
-        if (!canPushAgainstRemote(exp, remote)) {
-          await recordConflict(exp, remote, "Server changed or local base version is unknown");
-          continue;
-        }
-      }
-      if (exp.is_deleted && !remoteRow) {
-        await db.transaction("rw", db.expenses, db.sync_queue, async () => {
-          await db.expenses.delete(exp.id); await db.sync_queue.where("entity_id").equals(exp.id).delete();
-        });
-        pushed++; continue;
-      }
-      let remoteImagePath = exp.receipt_image_path;
-      if (!exp.is_deleted && !remoteImagePath && exp.local_image_id) {
-        const blob = await getLocalImageBlob(exp.local_image_id);
-        if (!blob) throw new Error("Receipt image unavailable; transaction remains pending.");
-        const ym = (exp.transaction_date || getTodayISO()).slice(0, 7);
-        const ext = blob.type.includes("jpeg") ? "jpg" : "webp";
-        const candidatePath = `${user.id}/${ym}/${exp.id}.${ext}`;
-        const { error: upErr } = await supabase.storage.from(RECEIPT_BUCKET).upload(candidatePath, blob, { contentType: blob.type || "image/webp", upsert: true });
-        if (upErr) throw new Error(upErr.message);
-        remoteImagePath = candidatePath;
-      }
-      const payload = toRemoteExpense(exp, user.id, remoteImagePath);
-      const result = remoteRow
-        ? await supabase.from("expenses").update({ ...payload, version: Math.max(payload.version, Number(remoteRow.version) + 1) }).eq("id", exp.id).eq("user_id", user.id).eq("version", remoteRow.version).eq("updated_at", remoteRow.updated_at).select("*").maybeSingle()
-        : await supabase.from("expenses").insert(payload).select("*").single();
-      if (result.error) throw new Error(result.error.message);
-      if (!result.data) throw new Error("Concurrent server update detected; retry to review conflict.");
-      const saved = fromRemoteExpense(result.data, exp);
-      await db.transaction("rw", db.expenses, db.sync_queue, async () => {
-        const current = await db.expenses.get(exp.id);
-        // Preserve a local edit made while the network request was running.
-        if (!current || current.version !== exp.version || current.updated_at !== exp.updated_at) return;
-        if (exp.is_deleted) await db.expenses.delete(exp.id);
-        else await db.expenses.put({ ...saved, user_id: user.id, local_image_id: exp.local_image_id });
-        await db.sync_queue.where("entity_id").equals(exp.id).delete();
-      });
-      pushed++;
+  const uploads=new Map<string,Promise<{path:string;hash:string}>>();
+  const upload=async(exp:Expense)=>{
+    const id=exp.local_image_id!;
+    let pending=uploads.get(id);
+    if(!pending){
+      pending=(async()=>{
+        const blob=await getLocalImageBlob(id);
+        if(!blob)throw new Error("Receipt image missing; entry remains pending.");
+        const hash=await computeBlobSha256(blob);
+        if(exp.image_hash&&/^[a-f0-9]{64}$/i.test(exp.image_hash)&&exp.image_hash!==hash)throw new Error("Receipt image hash mismatch.");
+        const ext=blob.type.includes("jpeg")?"jpg":blob.type.includes("png")?"png":"webp";
+        const path=owner+"/blobs/"+hash+"."+ext;
+        const {error}=await supabase.storage.from(RECEIPT_BUCKET).upload(path,blob,{contentType:blob.type||"image/webp",upsert:true});
+        if(error)throw new Error(error.message);
+        return {path,hash};
+      })();
+      uploads.set(id,pending);
     }
-
-    // 2. Pull remote changes incrementally with composite (updated_at, id) keyset pagination
-    let cursor = getSyncCursor(user.id);
-    let keepPaging = true;
-    let pageGuard = 0;
-
-    while (keepPaging && pageGuard < 40) {
-      pageGuard++;
-      let pullQuery = supabase
-        .from("expenses")
-        .select("*")
-        .eq("user_id", user.id)
-        .order("updated_at", { ascending: true })
-        .order("id", { ascending: true })
-        .limit(PULL_PAGE_SIZE);
-
-      if (cursor) {
-        pullQuery = pullQuery.or(
-          `updated_at.gt.${cursor.updated_at},and(updated_at.eq.${cursor.updated_at},id.gt.${cursor.id})`
-        );
+    return pending;
+  };
+  const pushOne=async(exp:Expense)=>{
+    try{
+      await requireActive(owner);
+      const remoteRow=remoteMap.get(exp.id);
+      // Mark the exact snapshot pending before starting network IO, so a concurrent
+      // local delete cannot accidentally discard the only tombstone.
+      const stillCurrent=await db.transaction("rw",db.expenses,async()=>{const current=await db.expenses.get(exp.id);if(!current||current.version!==exp.version||current.updated_at!==exp.updated_at)return false;await db.expenses.update(exp.id,{sync_status:"pending"});return true;});
+      if(!stillCurrent)return;
+      if(remoteRow){
+        const remote=fromRemoteExpense(remoteRow,exp);
+        if(sameExpenseContent(exp,remote)&&(!exp.local_image_id||Boolean(remote.receipt_image_path)||exp.is_deleted)){await acknowledge(exp,remoteRow);result.pushed++;return;}
+        if(!canPushAgainstRemote(exp,remote)){await recordConflict(exp,remote,"Server changed or local base version is unknown");return;}
+      }else if(exp.sync_base_version!==undefined){
+        // A previously acknowledged cloud row disappeared (not an ordinary tombstone).
+        throw new Error("Previously synced record is missing from cloud; local copy retained.");
       }
-
-      const { data: remoteRows, error: pullErr } = await pullQuery;
-      if (pullErr) throw new Error(pullErr.message);
-
-      const batch = remoteRows ?? [];
-      for (const row of batch) {
-        const remoteUpdated = String(row.updated_at ?? "");
-        const remoteId = String(row.id ?? "");
-        if (remoteUpdated && remoteId) {
-          const nextEpoch = Date.parse(remoteUpdated) || 0;
-          const curEpoch = cursor ? Date.parse(cursor.updated_at) || 0 : -1;
-          if (
-            !cursor ||
-            nextEpoch > curEpoch ||
-            (nextEpoch === curEpoch && remoteId > cursor.id)
-          ) {
-            cursor = { updated_at: remoteUpdated, id: remoteId };
+      if(exp.is_deleted&&!remoteRow){
+        await db.transaction("rw",db.expenses,db.sync_queue,async()=>{
+          const current=await db.expenses.get(exp.id);
+          if(current&&current.is_deleted&&current.version===exp.version&&current.updated_at===exp.updated_at){
+            await db.expenses.delete(exp.id);await db.sync_queue.where("entity_id").equals(exp.id).delete();
           }
-        }
-
-        const local = await db.expenses.get(remoteId);
-        if (row.ledger_id === "sandbox" || (local && local.user_id !== user.id && local.user_id !== "local")) continue;
-        const remoteExp = fromRemoteExpense(row, local);
-        if (local && await db.sync_conflicts.get(`conflict-${local.id}`)) continue;
-        const remoteDeleted = Boolean(row.deleted_at);
-        const decision = resolveSyncMerge(local, remoteExp, remoteDeleted);
-
-        if (decision.action === "delete_local") {
-          await db.expenses.delete(remoteId);
-          pulled++;
-        } else if (decision.action === "conflict" && local) {
-          await db.sync_conflicts.put({
-            id: `conflict-${local.id}`,
-            expense_id: local.id,
-            local_snapshot: local,
-            remote_snapshot: remoteExp,
-            reason: decision.reason,
-            detected_at: new Date().toISOString(),
-          });
-          conflicts++;
-        } else if (decision.action === "apply_remote") {
-          await db.expenses.put(remoteExp);
-          pulled++;
-        }
+        });result.pushed++;return;
       }
-
-      if (cursor) {
-        saveSyncCursor(user.id, cursor);
-      }
-      keepPaging = batch.length >= PULL_PAGE_SIZE;
-    }
-
-    return { pushed, pulled, conflicts, extractedOffline };
-  } catch (err) {
-    return {
-      pushed,
-      pulled,
-      conflicts,
-      extractedOffline,
-      error: err instanceof Error ? err.message : "Sync failed",
-    };
+      let remotePath=exp.receipt_image_path,hash=exp.image_hash,uploaded=false;
+      if(remotePath&&!remotePath.startsWith(owner+"/"))throw new Error("Receipt belongs to another account.");
+      if(!exp.is_deleted&&!remotePath&&exp.local_image_id){const stored=await upload(exp);remotePath=stored.path;hash=stored.hash;uploaded=true;}
+      const payload:Partial<RemoteExpenseRow>=toRemoteExpense({...exp,image_hash:hash},owner,remotePath);
+      delete payload.updated_at; // server timestamps; never advance pull cursor from a device clock
+      if(!payload.created_at||!Number.isFinite(Date.parse(payload.created_at)))delete payload.created_at;
+      if(remoteRow)delete payload.created_at;
+      const response=remoteRow
+        ?await supabase.from("expenses").update({...payload,version:Math.max(exp.version??1,Number(remoteRow.version)+1)}).eq("id",exp.id).eq("user_id",owner).eq("version",remoteRow.version).eq("updated_at",remoteRow.updated_at).select("*").maybeSingle()
+        :await supabase.from("expenses").insert(payload).select("*").single();
+      if(response.error)throw new Error(response.error.message);
+      if(!response.data)throw new Error("Concurrent cloud update; retry to review conflict.");
+      await acknowledge(exp,response.data as RemoteExpenseRow,uploaded);result.pushed++;
+    }catch(err){errors.push(message(err));}
+  };
+  // Parents must precede refunds. Bounded concurrent writes keep network latency low.
+  for(const group of [candidates.filter(e=>!e.parent_id),candidates.filter(e=>e.parent_id)]){
+    for(let i=0;i<group.length;i+=4)await Promise.all(group.slice(i,i+4).map(pushOne));
   }
+}
+
+async function pullExpenses(supabase:SupabaseClient,owner:string,result:SyncResult){
+  const prior=await readCursor(owner);
+  const full=!prior||Date.now()-(prior.full_at??0)>86400000;
+  // Re-read a bounded overlap to catch late commits and clock granularity ties.
+  let cursor:SyncCursor|null=full?null:{updated_at:new Date(Date.parse(prior!.updated_at)-120000).toISOString(),id:"00000000-0000-0000-0000-000000000000"};
+  const fullAt=full?Date.now():prior?.full_at;
+  for(let page=0;page<40;page++){
+    await requireActive(owner);
+    let query=supabase.from("expenses").select("*").eq("user_id",owner).order("updated_at").order("id").limit(PULL_PAGE_SIZE);
+    if(cursor)query=query.or(`updated_at.gt.${cursor.updated_at},and(updated_at.eq.${cursor.updated_at},id.gt.${cursor.id})`);
+    const {data,error}=await query;if(error)throw new Error(error.message);
+    const batch=(data??[]) as RemoteExpenseRow[];
+    await db.transaction("rw",db.expenses,db.sync_conflicts,db.sync_queue,db.sync_state,async()=>{
+      await requireActive(owner);
+      const locals=await db.expenses.bulkGet(batch.map(r=>r.id));
+      for(let i=0;i<batch.length;i++){
+        const row=batch[i],local=locals[i];
+        if(row.user_id!==owner||row.ledger_id==="sandbox"||local?.ledger_id==="sandbox"||(local&&local.user_id!==owner&&local.user_id!=="local"))continue;
+        const remote=fromRemoteExpense(row,local);
+        const decision=resolveSyncMerge(local,remote,Boolean(row.deleted_at));
+        if(decision.action==="delete_local"){
+          await db.expenses.delete(row.id);await db.sync_queue.where("entity_id").equals(row.id).delete();await db.sync_conflicts.delete("conflict-"+row.id);if(local)result.pulled++;
+        }else if(decision.action==="apply_remote"){
+          await db.expenses.put(remote);await db.sync_queue.where("entity_id").equals(row.id).delete();await db.sync_conflicts.delete("conflict-"+row.id);result.pulled++;
+        }else if(decision.action==="conflict"&&local){
+          await db.sync_conflicts.put({id:"conflict-"+row.id,expense_id:row.id,local_snapshot:local,remote_snapshot:remote,reason:decision.reason,detected_at:new Date().toISOString()});
+        }
+      }
+      const last=batch.at(-1);
+      if(last){
+        cursor={updated_at:last.updated_at,id:last.id,full_at:fullAt};
+        await db.sync_state.put({key:cursorKey(owner),value:JSON.stringify(cursor)});
+      }else if(full&&prior){
+        await db.sync_state.put({key:cursorKey(owner),value:JSON.stringify({...prior,full_at:fullAt})});
+      }
+    });
+    if(batch.length<PULL_PAGE_SIZE)return;
+  }
+  throw new Error("Large cloud ledger: additional pages remain for next sync.");
+}
+
+async function cacheCloudImages(supabase:SupabaseClient,owner:string):Promise<number>{
+  const rows=await db.expenses.filter(e=>e.user_id===owner&&e.sync_status==="synced"&&!e.is_deleted&&Boolean(e.receipt_image_path?.startsWith(owner+"/"))&&!e.local_image_id).limit(20).toArray();
+  let count=0;
+  for(const exp of rows){
+    await requireActive(owner);
+    const path=exp.receipt_image_path!;
+    try{
+      let image=exp.image_hash?await db.receipt_images.where("sha256").equals(exp.image_hash).first():undefined;
+      if(!image){
+        const {data,error}=await supabase.storage.from(RECEIPT_BUCKET).download(path);
+        if(error||!data)continue;
+        const hash=await computeBlobSha256(data);
+        if(exp.image_hash&&/^[a-f0-9]{64}$/i.test(exp.image_hash)&&hash!==exp.image_hash)continue;
+        image={id:crypto.randomUUID(),blob:data,sha256:hash,mime_type:data.type,size_bytes:data.size,created_at:new Date().toISOString()};
+      }
+      const record=image;
+      await db.transaction("rw",db.expenses,db.receipt_images,async()=>{
+        const current=await db.expenses.get(exp.id);
+        if(!current||current.receipt_image_path!==path||current.local_image_id||current.is_deleted)return;
+        await db.receipt_images.put(record);
+        await db.expenses.update(exp.id,{local_image_id:record.id});
+        count++;
+      });
+    }catch{/* Remote path stays available; retry next sync. */}
+  }
+  return count;
+}
+
+async function performSync(extractOffline:boolean):Promise<SyncResult>{
+  const result=emptyResult();
+  if(!isSupabaseConfigured()||!navigator.onLine)return {...result,error:"Cloud sync is unavailable or offline."};
+  const errors:string[]=[];
+  try{
+    const supabase=createClient();
+    const {data:{user},error}=await supabase.auth.getUser();
+    if(error||!user)throw new Error("Sign in before syncing.");
+    const owner=user.id;
+    if(!syncEnabled(owner))throw new Error("Cloud sync is disabled.");
+    await bindSyncDevice(owner);
+    if(extractOffline)result.extractedOffline=await processOfflineExtractions(owner);
+    try{await pushExpenses(supabase,owner,result,errors);}catch(err){errors.push(message(err));}
+    try{await pullExpenses(supabase,owner,result);}catch(err){errors.push(message(err));}
+    try{
+      await requireActive(owner);
+      const meta=await syncMetadata(supabase,owner);
+      result.metadataPushed=meta.pushed;result.metadataPulled=meta.pulled;result.metadataConflicts=meta.conflicts;
+    }catch(err){errors.push(message(err));}
+    try{result.imagesCached=await cacheCloudImages(supabase,owner);}catch(err){errors.push(message(err));}
+    result.conflicts=await db.sync_conflicts.filter(c=>c.remote_snapshot.user_id===owner).count();
+    if(!errors.length)localStorage.setItem(LAST_SYNCED_KEY+":"+owner,new Date().toISOString());
+  }catch(err){errors.push(message(err));}
+  if(errors.length)result.error=[...new Set(errors)].slice(0,3).join(" | ");
+  return result;
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
