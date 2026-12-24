@@ -35,6 +35,8 @@ import { cn } from "@/lib/utils";
 
 type InsightTab = "prices" | "subscriptions" | "warranty";
 
+const EMPTY_QUERY_ROWS: never[] = [];
+
 export default function InsightsPage() {
   const { lang } = useI18n();
   const { primaryCurrency, rates, activeLedgerId, userId } = useLocalApp();
@@ -57,7 +59,7 @@ export default function InsightsPage() {
           )
           .toArray(),
       [activeLedgerId, userId]
-    ) ?? [];
+    ) ?? EMPTY_QUERY_ROWS;
 
   // 1. Item-level Price Tracker data
   const allLineItems = useMemo(() => {

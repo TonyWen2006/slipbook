@@ -132,7 +132,7 @@ export function ExpenseForm({
     Boolean(initialValues?.is_warranty)
   );
   const [warrantyMonths, setWarrantyMonths] = useState(
-    initialValues?.warranty_months || 12
+    initialValues?.warranty_months ?? 0
   );
   const [isRecurring, setIsRecurring] = useState(
     Boolean(initialValues?.is_recurring)
@@ -641,10 +641,10 @@ export function ExpenseForm({
               <div className="inline-flex items-center gap-1">
                 <Input
                   type="number"
-                  min={1}
+                  min={0}
                   max={120}
                   value={warrantyMonths}
-                  onChange={(e) => setWarrantyMonths(Number(e.target.value) || 12)}
+                  onChange={(e) => setWarrantyMonths(Math.min(120, Math.max(0, Math.trunc(Number(e.target.value) || 0))))}
                   className="h-7 w-16 font-mono text-xs"
                 />
                 <span className="text-muted-foreground">

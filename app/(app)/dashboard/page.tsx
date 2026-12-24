@@ -60,6 +60,8 @@ import { cn } from "@/lib/utils";
 
 type Period = "month" | "30d" | "all";
 
+const EMPTY_QUERY_ROWS: never[] = [];
+
 export default function DashboardPage() {
   const { t, lang } = useI18n();
   const {
@@ -91,16 +93,15 @@ export default function DashboardPage() {
           )
           .toArray(),
       [activeLedgerId, userId]
-    ) ?? [];
+    ) ?? EMPTY_QUERY_ROWS;
 
-  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income").toArray(),[]) ?? [];
-  const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
-  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
-  const statementTxns = useLiveQuery(() => db.statement_txns.filter((t) => t.ledger_id === activeLedgerId).toArray(), [activeLedgerId]) ?? [];
-  const monthlyClosures = useLiveQuery(() => db.monthly_closures.toArray(), []) ?? [];
+  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income").toArray(),[]) ?? EMPTY_QUERY_ROWS;
+  const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? EMPTY_QUERY_ROWS;
+  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? EMPTY_QUERY_ROWS;
+  const statementTxns = useLiveQuery(() => db.statement_txns.filter((t) => t.ledger_id === activeLedgerId).toArray(), [activeLedgerId]) ?? EMPTY_QUERY_ROWS;
+  const monthlyClosures = useLiveQuery(() => db.monthly_closures.toArray(), []) ?? EMPTY_QUERY_ROWS;
   const reports =
-    useLiveQuery(() => db.reports.orderBy("created_at").reverse().toArray(), []) ??
-    [];
+    useLiveQuery(() => db.reports.orderBy("created_at").reverse().toArray(), []) ?? EMPTY_QUERY_ROWS;
 
   const currentMonthKey = useMemo(() => {
     const now = new Date();

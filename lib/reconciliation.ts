@@ -102,7 +102,10 @@ function solveMaxWeightAssignment(weights: number[][]): Map<number, number> {
   const cols = weights[0]?.length ?? 0;
   if (cols === 0) return new Map();
 
-  const n = Math.max(rows, cols);
+  if(rows>cols){
+    const transposed=Array.from({length:cols},(_,c)=>weights.map(row=>row[c]));
+    return new Map([...solveMaxWeightAssignment(transposed)].map(([c,r])=>[r,c]));
+  }
   let maxW = 0;
   for (let i = 0; i < rows; i++) {
     for (let j = 0; j < cols; j++) {
@@ -111,35 +114,25 @@ function solveMaxWeightAssignment(weights: number[][]): Map<number, number> {
   }
   if (maxW <= 0) return new Map();
 
-  // Convert max-weight to min-cost on an n x n padded matrix (1-indexed for clean Kuhn-Munkres)
-  const cost: number[][] = Array.from({ length: n + 1 }, () =>
-    new Array<number>(n + 1).fill(maxW)
-  );
-  for (let i = 0; i < rows; i++) {
-    for (let j = 0; j < cols; j++) {
-      const w = Math.max(0, weights[i][j]);
-      cost[i + 1][j + 1] = maxW - w;
-    }
-  }
+  // Rectangular Hungarian avoids padding a small statement to the number of receipts.
+  const u = new Array<number>(rows + 1).fill(0);
+  const v = new Array<number>(cols + 1).fill(0);
+  const p = new Array<number>(cols + 1).fill(0);
+  const way = new Array<number>(cols + 1).fill(0);
 
-  const u = new Array<number>(n + 1).fill(0);
-  const v = new Array<number>(n + 1).fill(0);
-  const p = new Array<number>(n + 1).fill(0);
-  const way = new Array<number>(n + 1).fill(0);
-
-  for (let i = 1; i <= n; i++) {
+  for (let i = 1; i <= rows; i++) {
     p[0] = i;
     let j0 = 0;
-    const minv = new Array<number>(n + 1).fill(Infinity);
-    const used = new Array<boolean>(n + 1).fill(false);
+    const minv = new Array<number>(cols + 1).fill(Infinity);
+    const used = new Array<boolean>(cols + 1).fill(false);
     do {
       used[j0] = true;
       const i0 = p[j0];
       let delta = Infinity;
       let j1 = 0;
-      for (let j = 1; j <= n; j++) {
+      for (let j = 1; j <= cols; j++) {
         if (!used[j]) {
-          const cur = cost[i0][j] - u[i0] - v[j];
+          const cur = maxW - weights[i0-1][j-1] - u[i0] - v[j];
           if (cur < minv[j]) {
             minv[j] = cur;
             way[j] = j0;
@@ -150,7 +143,7 @@ function solveMaxWeightAssignment(weights: number[][]): Map<number, number> {
           }
         }
       }
-      for (let j = 0; j <= n; j++) {
+      for (let j = 0; j <= cols; j++) {
         if (used[j]) {
           u[p[j]] += delta;
           v[j] -= delta;
@@ -177,6 +170,34 @@ function solveMaxWeightAssignment(weights: number[][]): Map<number, number> {
     }
   }
   return assignment;
+}
+
+/** Index actual candidate dates. A transaction only scores receipts within ±7 days. */
+function indexExpenseDays(expenses:Expense[]) {
+  const byDay=new Map<number,Expense[]>();
+  for(const e of expenses){const day=Date.parse(e.transaction_date.slice(0,10));if(!Number.isFinite(day))continue;const list=byDay.get(day)??[];list.push(e);byDay.set(day,list);}
+  return (date:string, radius:number):Expense[]=>{
+    const day=Date.parse(date.slice(0,10));if(!Number.isFinite(day))return [];
+    const result:Expense[]=[];for(let delta=-radius;delta<=radius;delta++)result.push(...(byDay.get(day+delta*86_400_000)??[]));return result;
+  };
+}
+
+/** Solve disjoint connected components independently; no positive edge crosses components,
+ * so the maximum total weight is identical to one global dense assignment. */
+function assignSparse(weights:Map<number,number>[], reverse:Map<number,Set<number>>):Map<number,number> {
+  const result=new Map<number,number>(),seen=new Set<number>();
+  for(let start=0;start<weights.length;start++){
+    if(seen.has(start)||!weights[start].size)continue;
+    const rows=[start],cols=new Set<number>();seen.add(start);
+    for(let i=0;i<rows.length;i++)for(const col of weights[rows[i]].keys()){
+      if(cols.has(col))continue;cols.add(col);
+      for(const row of reverse.get(col)??[])if(!seen.has(row)){seen.add(row);rows.push(row);}
+    }
+    rows.sort((a,b)=>a-b);const columns=[...cols].sort((a,b)=>a-b);
+    const local=solveMaxWeightAssignment(rows.map(row=>columns.map(col=>weights[row].get(col)??0)));
+    for(const [r,c] of local)result.set(rows[r],columns[c]);
+  }
+  return result;
 }
 
 function explainMatch(
@@ -308,6 +329,7 @@ export function computeTwoWayReconciliation(
   const activeExpenses = expenses.filter(
     (e) => !e.is_deleted && e.status === "confirmed" && e.match_status !== "ignored" && (e.type ?? "expense") !== "transfer"
   );
+  const expensesById = new Map(activeExpenses.map(e=>[e.id,e]));
   const confirmedExpenseIds = new Set<string>();
   const statementResults: ReconciliationCandidate[] = new Array(txns.length);
   const openTxnIndices: number[] = [];
@@ -321,7 +343,7 @@ export function computeTwoWayReconciliation(
     }
     if (txn.match_status === "matched" && txn.matched_expense_id) {
       const ids = [...new Set(txn.matched_expense_ids?.length ? txn.matched_expense_ids : [txn.matched_expense_id])];
-      const linked = ids.map((id) => activeExpenses.find((e) => e.id === id));
+      const linked = ids.map((id) => expensesById.get(id));
       if (linked.every((e): e is Expense => Boolean(e && compatibleScope(txn, e) && directionMatches(txn, e) && !confirmedExpenseIds.has(e.id)))) {
         for (const e of linked) confirmedExpenseIds.add(e.id);
         const diff = Number(Math.abs(txn.amount - linked.reduce((sum, e) => sum + e.total_amount, 0)).toFixed(2));
@@ -339,17 +361,23 @@ export function computeTwoWayReconciliation(
 
   // Pass 1: Global optimal maximum-weight bipartite assignment over open txns x open expenses
   const openExpenses = activeExpenses.filter((e) => !confirmedExpenseIds.has(e.id));
-  const weights: number[][] = openTxnIndices.map((txnIdx) => {
+  const openExpenseIndices = new Map(openExpenses.map((e,i)=>[e.id,i]));
+  const getOpenCandidates = indexExpenseDays(openExpenses);
+  const reverse = new Map<number,Set<number>>();
+  const weights: Map<number,number>[] = openTxnIndices.map((txnIdx,row) => {
     const txn = txns[txnIdx];
-    return openExpenses.map((exp) => {
+    const edges=new Map<number,number>();
+    for(const exp of getOpenCandidates(txn.txn_time,7)) {
       const s = scoreReconciliationMatch(txn, exp);
-      if (s < 55) return 0;
+      if (s < 55) continue;
       const exactBonus = Math.abs(txn.amount - exp.total_amount) < 0.01 ? 10 : 0;
-      return s + exactBonus;
-    });
+      const col=openExpenseIndices.get(exp.id)!;edges.set(col,s+exactBonus);
+      const refs=reverse.get(col)??new Set<number>();refs.add(row);reverse.set(col,refs);
+    }
+    return edges;
   });
 
-  const assignment = solveMaxWeightAssignment(weights);
+  const assignment = assignSparse(weights,reverse);
   const matchedOrSuggestedExpenseIds = new Set<string>(confirmedExpenseIds);
 
   for (let r = 0; r < openTxnIndices.length; r++) {
@@ -364,9 +392,9 @@ export function computeTwoWayReconciliation(
       const { reasonZh, reasonEn } = explainMatch(txn, best, diff);
       matchedOrSuggestedExpenseIds.add(best.id);
 
-      const assignedWeight = weights[r][colIdx];
-      const ambiguous = weights[r].some((w, c) => c !== colIdx && w > 0 && w >= assignedWeight - 5) ||
-        weights.some((row, other) => other !== r && row[colIdx] > 0 && row[colIdx] >= assignedWeight - 5);
+      const assignedWeight = weights[r].get(colIdx)!;
+      const ambiguous = [...weights[r]].some(([c,w]) => c !== colIdx && w >= assignedWeight - 5) ||
+        [...(reverse.get(colIdx)??[])].some(other => other !== r && (weights[other].get(colIdx)??0) >= assignedWeight - 5);
       const sameAccount = Boolean(txn.account_id && txn.account_id === best.account_id);
       const bucket: ReconciliationCandidate["bucket"] =
         score >= 80 && diff < 0.01 && sameAccount && !ambiguous
@@ -400,7 +428,7 @@ export function computeTwoWayReconciliation(
     const item = statementResults[idx];
     if (item.bucket !== "unmatched") continue;
 
-    const pool = activeExpenses.filter(
+    const pool = getOpenCandidates(item.txn.txn_time,1).filter(
       (e) =>
         !matchedOrSuggestedExpenseIds.has(e.id) &&
         compatibleScope(item.txn, e) && directionMatches(item.txn, e) &&

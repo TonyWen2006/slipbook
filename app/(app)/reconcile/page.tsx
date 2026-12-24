@@ -69,6 +69,8 @@ import {
 import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
+const EMPTY_QUERY_ROWS: never[] = [];
+
 export default function ReconcilePage() {
   const { lang } = useI18n();
   const {
@@ -90,8 +92,7 @@ export default function ReconcilePage() {
   const [selectedMonth, setSelectedMonth] = useState(defaultMonth);
 
   const accounts =
-    useLiveQuery(() => db.accounts.filter((a) => !a.archived).toArray(), []) ??
-    [];
+    useLiveQuery(() => db.accounts.filter((a) => !a.archived).toArray(), []) ?? EMPTY_QUERY_ROWS;
   const expenses =
     useLiveQuery(
       () =>
@@ -103,18 +104,18 @@ export default function ReconcilePage() {
           )
           .toArray(),
       [activeLedgerId, userId]
-    ) ?? [];
+    ) ?? EMPTY_QUERY_ROWS;
   const statementTxns =
     useLiveQuery(
       () => db.statement_txns.orderBy("txn_time").reverse().filter((t) => t.ledger_id === activeLedgerId).toArray(),
       [activeLedgerId]
-    ) ?? [];
-  const rules = useLiveQuery(() => db.rules.toArray(), []) ?? [];
+    ) ?? EMPTY_QUERY_ROWS;
+  const rules = useLiveQuery(() => db.rules.toArray(), []) ?? EMPTY_QUERY_ROWS;
   const monthlyClosures =
     useLiveQuery(
       () => db.monthly_closures.orderBy("month").reverse().toArray(),
       []
-    ) ?? [];
+    ) ?? EMPTY_QUERY_ROWS;
 
   const [editingStatement, setEditingStatement] = useState<StatementTxn|null>(null);
   const [statementError,setStatementError]=useState("");
@@ -297,7 +298,9 @@ export default function ReconcilePage() {
       return;
     }
 
-    const txnsToInsert: StatementTxn[] = freshRows.map(({direction_uncertain: _uncertain, ...r}) => ({
+    const txnsToInsert: StatementTxn[] = freshRows.map(({direction_uncertain, ...r}) => {
+      if(direction_uncertain) throw new Error("Unconfirmed statement direction");
+      return {
       ...r,
       suggested_type:r.suggested_type??suggestStatementType(r.direction,r.merchant+" "+(r.raw_note??"")),
       id: crypto.randomUUID(),
@@ -305,7 +308,8 @@ export default function ReconcilePage() {
       account_id: targetAccountId,
       import_batch_id: batchId,
       created_at: now,
-    }));
+      };
+    });
 
     await db.transaction("rw", db.statement_txns, db.expenses, db.sync_queue, async () => {
     await db.statement_txns.bulkPut(txnsToInsert);

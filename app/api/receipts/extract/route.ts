@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { extractJsonString, resolveVisionProvider } from "@/lib/ai-provider";
+import { resolveVisionProvider } from "@/lib/ai-provider";
 import { verifyApiToken, verifySameOrigin } from "@/lib/api-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 import {
@@ -11,9 +11,11 @@ import {
   type ReceiptExtractionResult,
 } from "@/lib/types/expense";
 
+import { aiFailure, parseModelJson, readRequestJson, requestAIContent } from "@/lib/ai-response";
+
 export const runtime = "nodejs";
 export const maxDuration = 30;
-export const PROMPT_VERSION = "v2.4";
+export const PROMPT_VERSION = "v2.5";
 
 const SYSTEM_PROMPT = `You are a fast, high-precision receipt and billing-statement extractor.
 The image may be EITHER:
@@ -29,7 +31,7 @@ Rules:
 - For a single itemized receipt, extract line items cleanly AND include optional numeric "subtotal", "discount", "service_charge", "tax", "tip" if shown on the receipt so totals can be audited.
 - Supported currencies: ${CURRENCIES.join(", ")} (default "HKD" for Hong Kong merchants/Octopus, "CNY" for Mainland China).
 - Supported categories: ${EXPENSE_CATEGORIES.join(", ")}.
-- Set "is_warranty": true and "warranty_months": 12 ONLY for electronics, appliances, or durable goods.
+- Set "is_warranty": true ONLY if an actual warranty is explicitly documented. Extract the documented warranty_months; if unknown set 0 and mark warranty_months uncertain. Never assume a 12-month warranty.
 - If any field (like a cut-off date) is missing/unclear, leave it empty and add the field name to uncertain_fields.
 - Return ONLY compact valid JSON with no markdown:
 {"expenses":[{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"subtotal":0,"discount":0,"service_charge":0,"tax":0,"tip":0,"currency":"HKD","category":"other","items":[{"name":"","quantity":1,"unit_price":0,"total_price":0}],"type":"expense","income_category":"other","statement_account":"unknown","statement_direction":"unknown","is_refund":false,"is_warranty":false,"warranty_months":0,"confidence":"high","uncertain_fields":[]}]}`;
@@ -52,7 +54,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const body = await request.json();
+    const body = await readRequestJson(request);
     const imageBase64 =
       typeof body?.imageBase64 === "string" ? body.imageBase64 : "";
 
@@ -69,9 +71,6 @@ export async function POST(request: Request) {
       windowMs: 10 * 60 * 1000,
     });
     if (rateLimited) return rateLimited;
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 18000);
 
     const requestBody: Record<string, unknown> = {
       model: config.model,
@@ -99,51 +98,9 @@ export async function POST(request: Request) {
       requestBody.enable_thinking = false;
     }
 
-    const apiRes = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-    }).finally(() => clearTimeout(timeoutId));
-
-    const apiJson = await apiRes.json();
-    if (!apiRes.ok) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            apiJson?.error?.message || `Vision API error (HTTP ${apiRes.status})`,
-        },
-        {
-          status:
-            apiRes.status >= 400 && apiRes.status < 600 ? apiRes.status : 500,
-        }
-      );
-    }
-
-    const rawContent: string = apiJson?.choices?.[0]?.message?.content ?? "";
-    let rawParsed: unknown;
-
-    try {
-      rawParsed = JSON.parse(extractJsonString(rawContent));
-    } catch (parseErr) {
-      // Self-repair call: ask model to fix truncated/malformed JSON once
-      // A repair is a second billable model call; reserve a second quota unit.
-      const repairLimited = await checkRateLimit(request, {keyPrefix: "receipt-repair", limit: 10, windowMs: 600_000});
-      if (repairLimited) return repairLimited;
-      const repaired = await repairMalformedJson(
-        config,
-        rawContent.slice(0, 3000),
-        parseErr instanceof Error ? parseErr.message : "Invalid JSON"
-      );
-      if (!repaired) {
-        throw new Error("AI output was truncated and could not be repaired.");
-      }
-      rawParsed = JSON.parse(extractJsonString(repaired));
-    }
+    const rawContent = await requestAIContent(config, requestBody, 20_000);
+    // Never repair a truncated statement by silently discarding rows.
+    const rawParsed = parseModelJson(rawContent);
 
     let extractedList: ReceiptExtractionResult[] = [];
     if (Array.isArray(rawParsed)) {
@@ -182,61 +139,8 @@ export async function POST(request: Request) {
       },
     });
   } catch (error) {
-    console.error("[/api/receipts/extract] error:", error);
-    return NextResponse.json(
-      {
-        success: false,
-        error:
-          error instanceof Error ? error.message : "Failed to extract receipt.",
-      },
-      { status: 500 }
-    );
-  }
-}
-
-async function repairMalformedJson(
-  config: { provider: string; apiKey: string; baseUrl: string; model: string },
-  brokenText: string,
-  errorMsg: string
-): Promise<string | null> {
-  try {
-    const body: Record<string, unknown> = {
-      model: config.model,
-      temperature: 0,
-      max_tokens: 2048,
-      messages: [
-        {
-          role: "system",
-          content:
-            "Fix the truncated or malformed JSON into valid JSON matching {\"expenses\":[...]}. Drop any incomplete trailing item. Output ONLY valid JSON.",
-        },
-        {
-          role: "user",
-          content: `Error: ${errorMsg}\nBroken JSON:\n${brokenText}`,
-        },
-      ],
-    };
-    if (config.provider === "deepseek") {
-      body.thinking = { type: "disabled" };
-      body.response_format = { type: "json_object" };
-    } else {
-      body.enable_thinking = false;
-    }
-
-    const res = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-      signal: AbortSignal.timeout(7_000),
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) return null;
-    const json = await res.json();
-    return json?.choices?.[0]?.message?.content ?? null;
-  } catch {
-    return null;
+    const failure = aiFailure(error);
+    return NextResponse.json({success:false,error:failure.error},{status:failure.status});
   }
 }
 
@@ -244,10 +148,12 @@ function normalizeExtraction(
   item: ReceiptExtractionResult
 ): ReceiptExtractionResult {
   const uncertain = new Set(item.uncertain_fields);
-  const date = item.date || getTodayISO();
+  const validDate = /^\d{4}-\d{2}-\d{2}$/.test(item.date) && Number.isFinite(Date.parse(item.date)) && new Date(item.date).toISOString().slice(0, 10) === item.date;
+  const date = validDate ? item.date : getTodayISO();
 
   if (!item.merchant_name) uncertain.add("merchant_name");
-  if (!item.date) uncertain.add("date");
+  if (!validDate) uncertain.add("date");
+  if (item.is_warranty && !item.warranty_months) uncertain.add("warranty_months");
   if (item.total_amount <= 0) uncertain.add("total_amount");
 
   const items = item.items.map((line) => {
@@ -280,7 +186,7 @@ function normalizeExtraction(
     total_amount: Math.abs(Number(item.total_amount.toFixed(2))),
     items,
     is_warranty: Boolean(item.is_warranty),
-    warranty_months: item.is_warranty ? item.warranty_months || 12 : 0,
+    warranty_months: item.is_warranty ? item.warranty_months : 0,
     confidence,
     uncertain_fields: uncertainFields,
   };

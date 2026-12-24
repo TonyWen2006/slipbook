@@ -1,5 +1,6 @@
 "use client";
 
+import { LocalReceiptImage } from "@/components/expenses/LocalReceiptImage";
 import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -69,7 +70,7 @@ import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
 type ScanStage = "idle" | "processing" | "review" | "saved";
-const CLIENT_PROMPT_VERSION = "v2.4";
+const CLIENT_PROMPT_VERSION = "v2.5";
 
 function ScanPageContent() {
   const { t, lang } = useI18n();
@@ -467,7 +468,6 @@ function ScanPageContent() {
       lang,
       populateExtractedList,
       primaryCurrency,
-      t.scan.extractFailed,
       t.scan.extracting,
       userId,
     ]
@@ -888,7 +888,7 @@ function ScanPageContent() {
         <Card className="border-border shadow-none">
           <CardContent className="flex flex-col items-center justify-center gap-4 py-12">
             {compressed && (
-              <img
+              <LocalReceiptImage
                 src={compressed.dataUrl}
                 alt="Receipt preview"
                 className="max-h-48 rounded-lg border border-border object-contain opacity-60"
@@ -941,7 +941,7 @@ function ScanPageContent() {
           {compressed && (
             <Card className="border-border shadow-none">
               <CardContent className="flex flex-col sm:flex-row items-center gap-4 py-4">
-                <img
+                <LocalReceiptImage
                   src={compressed.dataUrl}
                   alt="Receipt"
                   className="h-36 w-28 rounded-md border border-border object-cover bg-secondary shrink-0"

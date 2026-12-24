@@ -1,12 +1,15 @@
 import { NextResponse } from "next/server";
-import { extractJsonString, resolveTextProvider } from "@/lib/ai-provider";
+import { resolveTextProvider } from "@/lib/ai-provider";
 import { verifyApiToken, verifySameOrigin } from "@/lib/api-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { EXPENSE_CATEGORIES, getTodayISO } from "@/lib/types/expense";
 
 import { AssistantPlanSchema, AssistantStatsSchema, explicitDetails } from "@/lib/assistant-analytics";
 
+import { aiFailure, readRequestJson, requestAIContent, parseModelJson } from "@/lib/ai-response";
+
 export const runtime = "nodejs";
+export const maxDuration = 30;
 
 /**
  * V3 Chat with Receipts (Text-to-Filter / Tool Calling architecture):
@@ -31,7 +34,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const body = await request.json();
+    const body = await readRequestJson(request);
     const mode = body?.mode === "answer" ? "answer" : "plan";
     const question =
       typeof body?.question === "string" ? body.question.trim() : "";
@@ -74,26 +77,8 @@ Use actual enum values, not the pipes. Default to current month unless user asks
         requestBody.enable_thinking = false;
       }
 
-      const res = await fetch(`${config.baseUrl}/chat/completions`, {
-        method: "POST",
-        signal: AbortSignal.timeout(20_000),
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${config.apiKey}`,
-        },
-        body: JSON.stringify(requestBody),
-      });
-
-      const json = await res.json();
-      if (!res.ok) {
-        return NextResponse.json(
-          { success: false, error: json?.error?.message || "Planner failed" },
-          { status: 500 }
-        );
-      }
-
-      const raw = json?.choices?.[0]?.message?.content ?? "{}";
-      const parsed = AssistantPlanSchema.safeParse(JSON.parse(extractJsonString(raw)));
+      const raw = await requestAIContent(config, requestBody);
+      const parsed = AssistantPlanSchema.safeParse(parseModelJson(raw));
       if (!parsed.success) return NextResponse.json({success:false,error:"Invalid query plan"},{status:422});
       const filter = parsed.data;
       return NextResponse.json({ success: true, filter });
@@ -126,33 +111,10 @@ Use actual enum values, not the pipes. Default to current month unless user asks
       requestBody.enable_thinking = false;
     }
 
-    const res = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-        signal: AbortSignal.timeout(20_000),
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-    });
-
-    const json = await res.json();
-    if (!res.ok) {
-      return NextResponse.json(
-        { success: false, error: json?.error?.message || "Answer failed" },
-        { status: 500 }
-      );
-    }
-
-    const reply = String(json?.choices?.[0]?.message?.content ?? "").trim();
+    const reply = await requestAIContent(config, requestBody);
     return NextResponse.json({ success: true, reply });
   } catch (err) {
-    return NextResponse.json(
-      {
-        success: false,
-        error: err instanceof Error ? err.message : "Chat failed",
-      },
-      { status: 500 }
-    );
+    const failure = aiFailure(err);
+    return NextResponse.json({success:false,error:failure.error},{status:failure.status});
   }
 }

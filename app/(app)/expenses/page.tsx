@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
+import { LocalReceiptImage } from "@/components/expenses/LocalReceiptImage";
 import {
   Search,
   X,
@@ -60,13 +61,15 @@ import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 import { cn } from "@/lib/utils";
 
+const EMPTY_QUERY_ROWS: never[] = [];
+
 export default function ExpensesPage() {
   const { t, lang } = useI18n();
   const { cloudSyncEnabled, isOnline, userId, triggerSync, activeLedgerId } =
     useLocalApp();
 
   const [txFilter, setTxFilter] = useState("all");
-  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income").toArray(),[]) ?? [];
+  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income").toArray(),[]) ?? EMPTY_QUERY_ROWS;
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("all");
   const [accountFilter, setAccountFilter] = useState("all");
@@ -108,8 +111,8 @@ export default function ExpensesPage() {
           )
           .toArray(),
       [activeLedgerId, userId]
-    ) ?? [];
-  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
+    ) ?? EMPTY_QUERY_ROWS;
+  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? EMPTY_QUERY_ROWS;
   const accountMap = useMemo(
     () => new Map(accounts.map((a) => [a.id, a.name])),
     [accounts]
@@ -652,7 +655,7 @@ export default function ExpensesPage() {
                     rel="noreferrer"
                     className="block overflow-hidden rounded-lg border border-border bg-secondary"
                   >
-                    <img
+                    <LocalReceiptImage
                       src={imagePreviewUrl}
                       alt={selected.merchant_name}
                       className="max-h-60 w-full object-contain"

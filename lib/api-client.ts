@@ -1,11 +1,14 @@
 "use client";
 
 let cachedToken: { token: string; expiresAt: number } | null = null;
+let tokenRequest: Promise<string> | null = null;
 
 async function getClientApiToken(forceRefresh = false): Promise<string> {
   if (!forceRefresh && cachedToken && Date.now() < cachedToken.expiresAt - 30_000) {
     return cachedToken.token;
   }
+  if (tokenRequest) return tokenRequest;
+  tokenRequest = (async () => {
   try {
     const res = await fetch("/api/token", {
       cache: "no-store",
@@ -24,6 +27,17 @@ async function getClientApiToken(forceRefresh = false): Promise<string> {
     // network error
   }
   return "";
+  })();
+  try { return await tokenRequest; } finally { tokenRequest=null; }
+}
+
+/** Gateway errors can arrive as HTML; keep the JSON contract for existing callers. */
+async function normalizeApiResponse(response: Response): Promise<Response> {
+  if (response.headers.get("content-type")?.includes("json")) {
+    try { await response.clone().json(); return response; } catch { /* invalid JSON */ }
+  }
+  const status = response.ok ? 502 : response.status;
+  return new Response(JSON.stringify({success:false,error:status===504?"Service timed out. Please try again.":"Service returned an invalid response. Please try again."}),{status:status>=400&&status<=599?status:502,headers:{"Content-Type":"application/json"}});
 }
 
 /**
@@ -50,7 +64,7 @@ export async function fetchAiEndpoint(
     cachedToken = null;
     const freshToken = await getClientApiToken(true);
     if (freshToken) {
-      return fetch(url, {
+      return normalizeApiResponse(await fetch(url, {
         method: "POST",
         credentials: "same-origin",
         headers: {
@@ -58,9 +72,9 @@ export async function fetchAiEndpoint(
           "X-RT-Token": freshToken,
         },
         body: JSON.stringify(payload),
-      });
+      }));
     }
   }
 
-  return res;
+  return normalizeApiResponse(res);
 }

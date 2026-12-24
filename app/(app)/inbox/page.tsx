@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
+import { LocalReceiptImage } from "@/components/expenses/LocalReceiptImage";
 import {
   CheckCircle2,
   Inbox,
@@ -230,7 +231,7 @@ export default function InboxPage() {
                   {isEditing ? (
                     <div className="space-y-3 rounded-xl border border-border bg-secondary/30 p-3">
                       {previewUrl && (
-                        <img
+                        <LocalReceiptImage
                           src={previewUrl}
                           alt="Receipt"
                           className="max-h-52 w-full rounded-lg border border-border object-contain bg-background"

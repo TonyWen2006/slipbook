@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { extractJsonString, resolveTextProvider } from "@/lib/ai-provider";
+import { resolveTextProvider } from "@/lib/ai-provider";
 import { verifyApiToken, verifySameOrigin } from "@/lib/api-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 import {
@@ -9,16 +9,16 @@ import {
   getTodayISO,
 } from "@/lib/types/expense";
 
+import { aiFailure, readRequestJson, requestAIContent, parseModelJson } from "@/lib/ai-response";
+
 export const runtime = "nodejs";
+export const maxDuration = 30;
 
 const QuickLogSchema = z.object({
   type: z.enum(["expense","income","refund","transfer"]).catch("expense").default("expense"),
   income_category: z.enum(["salary","bonus","freelance","scholarship","allowance","gift","investment","other"]).catch("other").default("other"),
   merchant_name: z.string().trim().catch(""),
-  date: z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/)
-    .catch(getTodayISO()),
+  date: z.iso.date(),
   total_amount: z.coerce.number().finite().positive(),
   currency: z.enum(CURRENCIES).catch("HKD"),
   category: z.enum(EXPENSE_CATEGORIES).catch("other"),
@@ -43,10 +43,10 @@ export async function POST(request: Request) {
       );
     }
 
-    const body = await request.json();
+    const body = await readRequestJson(request);
     const text = typeof body?.text === "string" ? body.text.trim() : "";
     const defaultCurrency =
-      typeof body?.defaultCurrency === "string" ? body.defaultCurrency : "HKD";
+      typeof body?.defaultCurrency === "string" && CURRENCIES.includes(body.defaultCurrency as typeof CURRENCIES[number]) ? body.defaultCurrency : "HKD";
 
     if (!text || text.length > 2000) {
       return NextResponse.json(
@@ -88,26 +88,8 @@ Return ONLY JSON:
       requestBody.enable_thinking = false;
     }
 
-    const res = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-        signal: AbortSignal.timeout(20_000),
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-    });
-
-    const json = await res.json();
-    if (!res.ok) {
-      return NextResponse.json(
-        { success: false, error: json?.error?.message || "AI parse failed" },
-        { status: 500 }
-      );
-    }
-
-    const raw = json?.choices?.[0]?.message?.content ?? "";
-    const parsed = QuickLogSchema.safeParse(JSON.parse(extractJsonString(raw)));
+    const raw = await requestAIContent(config, requestBody);
+    const parsed = QuickLogSchema.safeParse(parseModelJson(raw));
     if (!parsed.success) {
       return NextResponse.json(
         {
@@ -129,12 +111,7 @@ Return ONLY JSON:
 
     return NextResponse.json({ success: true, data });
   } catch (err) {
-    return NextResponse.json(
-      {
-        success: false,
-        error: err instanceof Error ? err.message : "Quick log failed",
-      },
-      { status: 500 }
-    );
+    const failure = aiFailure(err);
+    return NextResponse.json({success:false,error:failure.error},{status:failure.status});
   }
 }

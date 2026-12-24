@@ -37,22 +37,26 @@ export function resolveVisionProvider(): AIProviderConfig | null {
 }
 
 export function resolveTextProvider(): AIProviderConfig | null {
-  if (process.env.DEEPSEEK_API_KEY) {
+  // An explicit text provider never silently routes to another service. When unset,
+  // preserve historical text routing (DeepSeek first) for existing deployments.
+  const preferred = (process.env.TEXT_PROVIDER || "").trim().toLowerCase();
+  if (preferred && preferred !== "deepseek" && preferred !== "dashscope") return null;
+  if (preferred !== "dashscope" && process.env.DEEPSEEK_API_KEY) {
     return {
       provider: "deepseek",
       apiKey: process.env.DEEPSEEK_API_KEY,
       baseUrl: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com",
-      model: process.env.DEEPSEEK_VISION_MODEL || "deepseek-flash",
+      model: process.env.DEEPSEEK_TEXT_MODEL || process.env.DEEPSEEK_VISION_MODEL || "deepseek-flash",
     };
   }
-  if (process.env.DASHSCOPE_API_KEY) {
+  if (preferred !== "deepseek" && process.env.DASHSCOPE_API_KEY) {
     return {
       provider: "dashscope",
       apiKey: process.env.DASHSCOPE_API_KEY,
       baseUrl:
         process.env.DASHSCOPE_BASE_URL ||
         "https://dashscope.aliyuncs.com/compatible-mode/v1",
-      model: "qwen-plus",
+      model: process.env.DASHSCOPE_TEXT_MODEL || "qwen-plus",
     };
   }
   return null;

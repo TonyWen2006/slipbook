@@ -69,7 +69,6 @@ import {
   formatMoney,
   type AccountType,
   type Currency,
-  type Expense,
   type ExpenseCategory,
 } from "@/lib/types/expense";
 import { useI18n } from "@/lib/i18n";
@@ -98,6 +97,8 @@ function PaymentDueDateEditor({accountId, dueDate, lang}:{accountId:string;dueDa
     {error&&<p className="text-xs text-destructive">{en?"Unable to save date.":"保存日期失败。"}</p>}
   </div>;
 }
+
+const EMPTY_QUERY_ROWS: never[] = [];
 
 export default function SettingsPage() {
   const { t, lang } = useI18n();
@@ -134,16 +135,15 @@ export default function SettingsPage() {
           )
           .toArray(),
       [activeLedgerId, userId]
-    ) ?? [];
-  const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
+    ) ?? EMPTY_QUERY_ROWS;
+  const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? EMPTY_QUERY_ROWS;
   const accounts =
-    useLiveQuery(() => db.accounts.filter((a) => !a.archived).toArray(), []) ??
-    [];
-  const categories = useLiveQuery(() => db.categories.toArray(), []) ?? [];
+    useLiveQuery(() => db.accounts.filter((a) => !a.archived).toArray(), []) ?? EMPTY_QUERY_ROWS;
+  const categories = useLiveQuery(() => db.categories.toArray(), []) ?? EMPTY_QUERY_ROWS;
   const rules =
-    useLiveQuery(() => db.rules.orderBy("priority").toArray(), []) ?? [];
+    useLiveQuery(() => db.rules.orderBy("priority").toArray(), []) ?? EMPTY_QUERY_ROWS;
   const syncConflicts =
-    useLiveQuery(() => db.sync_conflicts.filter((c) => c.remote_snapshot.user_id === userId).toArray(), [userId]) ?? [];
+    useLiveQuery(() => db.sync_conflicts.filter((c) => c.remote_snapshot.user_id === userId).toArray(), [userId]) ?? EMPTY_QUERY_ROWS;
 
   const [storageEst, setStorageEst] = useState<{
     usageMB: number;
