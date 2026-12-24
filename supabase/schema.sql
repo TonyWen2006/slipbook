@@ -76,6 +76,7 @@ create index if not exists idx_expenses_user_account
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql
+set search_path = ''
 as $$
 begin
   new.updated_at = now();
@@ -151,7 +152,7 @@ alter table public.slipbook_api_quota enable row level security;
 revoke all on public.slipbook_api_quota from anon, authenticated;
 
 create or replace function public.consume_slipbook_quota(bucket text, window_seconds integer, max_requests integer, daily_cap integer)
-returns boolean language plpgsql security definer set search_path = '' as $$
+returns boolean language plpgsql security invoker set search_path = '' as $$
 declare
   slot text;
   today_key text;
@@ -179,3 +180,9 @@ end;
 $$;
 revoke all on function public.consume_slipbook_quota(text, integer, integer, integer) from public, anon, authenticated;
 grant execute on function public.consume_slipbook_quota(text, integer, integer, integer) to service_role;
+
+-- Explicit Data API privileges for newly provisioned projects.
+revoke all on table public.expenses from public, anon, authenticated;
+grant select, insert, update, delete on table public.expenses to authenticated;
+revoke all on table public.slipbook_api_quota from public, anon, authenticated;
+grant select, insert, update, delete on table public.slipbook_api_quota to service_role;
