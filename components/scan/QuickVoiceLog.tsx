@@ -23,7 +23,7 @@ interface SpeechRecognitionInstance {
 
 export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
   const { lang } = useI18n();
-  const { primaryCurrency, userId, cloudSyncEnabled, isOnline } = useLocalApp();
+  const { primaryCurrency, userId, cloudSyncEnabled, isOnline, activeLedgerId } = useLocalApp();
 
   const [text, setText] = useState("");
   const [listening, setListening] = useState(false);
@@ -94,6 +94,7 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
 
         await localCreateExpense(
           {
+            ledger_id: activeLedgerId,
             merchant_name: merchant,
             transaction_date: new Date().toISOString().slice(0, 10),
             total_amount: amt,
@@ -124,6 +125,7 @@ export function QuickVoiceLog({ onLogged }: { onLogged?: () => void }) {
       const d = json.data;
       await localCreateExpense(
         {
+          ledger_id: activeLedgerId,
           merchant_name: d.merchant_name,
           transaction_date: d.date,
           total_amount: d.total_amount,

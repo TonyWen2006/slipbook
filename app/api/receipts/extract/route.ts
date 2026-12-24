@@ -34,13 +34,6 @@ Rules:
 
 export async function POST(request: Request) {
   try {
-    const rateLimited = checkRateLimit(request, {
-      keyPrefix: "receipt-extract",
-      limit: 30,
-      windowMs: 10 * 60 * 1000,
-    });
-    if (rateLimited) return rateLimited;
-
     const token = request.headers.get("x-rt-token");
     if (!verifySameOrigin(request) || !verifyApiToken(token)) {
       return NextResponse.json(
@@ -61,15 +54,22 @@ export async function POST(request: Request) {
     const imageBase64 =
       typeof body?.imageBase64 === "string" ? body.imageBase64 : "";
 
-    if (!imageBase64 || !imageBase64.startsWith("data:image/")) {
+    if (imageBase64.length > 4_000_000 || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(imageBase64)) {
       return NextResponse.json(
         { success: false, error: "Invalid or missing receipt image." },
         { status: 400 }
       );
     }
 
+    const rateLimited = await checkRateLimit(request, {
+      keyPrefix: "receipt-extract",
+      limit: 30,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (rateLimited) return rateLimited;
+
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 28000);
+    const timeoutId = setTimeout(() => controller.abort(), 18000);
 
     const requestBody: Record<string, unknown> = {
       model: config.model,
@@ -129,6 +129,9 @@ export async function POST(request: Request) {
       rawParsed = JSON.parse(extractJsonString(rawContent));
     } catch (parseErr) {
       // Self-repair call: ask model to fix truncated/malformed JSON once
+      // A repair is a second billable model call; reserve a second quota unit.
+      const repairLimited = await checkRateLimit(request, {keyPrefix: "receipt-repair", limit: 10, windowMs: 600_000});
+      if (repairLimited) return repairLimited;
       const repaired = await repairMalformedJson(
         config,
         rawContent.slice(0, 3000),
@@ -220,6 +223,7 @@ async function repairMalformedJson(
 
     const res = await fetch(`${config.baseUrl}/chat/completions`, {
       method: "POST",
+      signal: AbortSignal.timeout(7_000),
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${config.apiKey}`,

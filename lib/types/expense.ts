@@ -108,6 +108,8 @@ export interface Expense {
   currency: Currency;
   fx_rate?: number; // locked FX rate to primary currency at entry time
   base_amount?: number; // locked converted amount in primary currency
+  base_currency?: Currency; // absent on legacy records; never infer from current settings
+  fx_rate_date?: string;
   category: ExpenseCategory;
   category_id?: string;
   subcategory_id?: string | null;
@@ -127,6 +129,8 @@ export interface Expense {
   sync_status: SyncStatus;
   is_deleted?: boolean;
   version?: number;
+  sync_base_version?: number; // version last successfully read from server
+  sync_base_updated_at?: string;
   created_at: string;
   updated_at: string;
 }

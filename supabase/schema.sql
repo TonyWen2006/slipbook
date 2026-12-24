@@ -17,6 +17,8 @@ create table if not exists public.expenses (
   currency text not null default 'HKD',
   fx_rate numeric(14, 6),
   base_amount numeric(14, 2),
+  base_currency text,
+  fx_rate_date text,
   category text not null default 'other',
   category_id text not null default 'cat-other',
   subcategory_id text,
@@ -47,6 +49,8 @@ alter table public.expenses add column if not exists to_account_id text;
 alter table public.expenses add column if not exists parent_id uuid references public.expenses(id) on delete set null;
 alter table public.expenses add column if not exists fx_rate numeric(14, 6);
 alter table public.expenses add column if not exists base_amount numeric(14, 2);
+alter table public.expenses add column if not exists base_currency text;
+alter table public.expenses add column if not exists fx_rate_date text;
 alter table public.expenses add column if not exists category_id text not null default 'cat-other';
 alter table public.expenses add column if not exists subcategory_id text;
 alter table public.expenses add column if not exists image_hash text;
@@ -136,3 +140,42 @@ drop policy if exists "Users can delete their own receipt images" on storage.obj
 create policy "Users can delete their own receipt images"
   on storage.objects for delete
   using (bucket_id = 'receipts' and (storage.foldername(name))[1] = auth.uid()::text);
+
+-- Server-only shared API quota: atomic counters across Vercel instances.
+create table if not exists public.slipbook_api_quota (
+  key text primary key,
+  used integer not null default 0,
+  expires_at timestamptz not null
+);
+alter table public.slipbook_api_quota enable row level security;
+revoke all on public.slipbook_api_quota from anon, authenticated;
+
+create or replace function public.consume_slipbook_quota(bucket text, window_seconds integer, max_requests integer, daily_cap integer)
+returns boolean language plpgsql security definer set search_path = '' as $$
+declare
+  slot text;
+  today_key text;
+  accepted integer;
+begin
+  if window_seconds < 1 or max_requests < 1 or daily_cap < 0 or length(bucket) > 160 then return false; end if;
+  delete from public.slipbook_api_quota where expires_at < now();
+  slot := 'window:' || bucket || ':' || floor(extract(epoch from now()) / window_seconds)::text;
+  insert into public.slipbook_api_quota as q(key, used, expires_at)
+    values (slot, 1, now() + make_interval(secs => window_seconds))
+    on conflict (key) do update set used = q.used + 1 where q.used < max_requests
+    returning used into accepted;
+  if accepted is null then return false; end if;
+  if daily_cap > 0 then
+    today_key := 'global:' || (now() at time zone 'UTC')::date::text;
+    accepted := null;
+    insert into public.slipbook_api_quota as q(key, used, expires_at)
+      values(today_key, 1, now() + interval '1 day')
+      on conflict (key) do update set used = q.used + 1 where q.used < daily_cap
+      returning used into accepted;
+    if accepted is null then return false; end if;
+  end if;
+  return true;
+end;
+$$;
+revoke all on function public.consume_slipbook_quota(text, integer, integer, integer) from public, anon, authenticated;
+grant execute on function public.consume_slipbook_quota(text, integer, integer, integer) to service_role;

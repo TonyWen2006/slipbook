@@ -32,10 +32,26 @@ function dayDiff(dateA: string, dateB: string): number {
   return Math.abs(Math.round((d1 - d2) / 86400000));
 }
 
+// Never compare nominal amounts across currencies or known different accounts.
+function compatibleScope(
+  txn: Pick<StatementTxn, "currency" | "account_id" | "ledger_id">,
+  exp: Pick<Expense, "currency" | "account_id" | "ledger_id">
+): boolean {
+  return txn.currency === exp.currency &&
+    txn.ledger_id === (exp.ledger_id ?? "local-default") &&
+    (!txn.account_id || !exp.account_id || txn.account_id === exp.account_id);
+}
+
+function directionMatches(txn: StatementTxn, exp: Expense): boolean {
+  const type = exp.type ?? "expense";
+  return txn.direction === "out" ? type === "expense" : type === "income" || type === "refund";
+}
+
 export function scoreReconciliationMatch(
-  txn: Pick<StatementTxn, "amount" | "txn_time" | "merchant" | "account_id" | "direction">,
-  exp: Pick<Expense, "total_amount" | "transaction_date" | "merchant_name" | "account_id" | "type">
+  txn: Pick<StatementTxn, "amount" | "txn_time" | "merchant" | "account_id" | "direction" | "currency" | "ledger_id">,
+  exp: Pick<Expense, "total_amount" | "transaction_date" | "merchant_name" | "account_id" | "type" | "currency" | "ledger_id">
 ): number {
+  if (!compatibleScope(txn, exp)) return -1;
   const expType = exp.type ?? "expense";
   if (txn.direction === "out" && expType !== "expense") return -1;
   if (txn.direction === "in" && expType !== "income" && expType !== "refund") {
@@ -260,7 +276,9 @@ export interface ReconciliationCandidate {
   amountDiff: number;
   reasonZh?: string;
   reasonEn?: string;
-  bucket: "auto_matched" | "amount_mismatch" | "pending_review" | "unmatched";
+  bucket: "auto_matched" | "amount_mismatch" | "pending_review" | "unmatched" | "ignored";
+  /** A persisted, valid user-confirmed link (not simply a suggested match). */
+  confirmed?: boolean;
 }
 
 export interface TwoWayReconciliationReport {
@@ -288,7 +306,7 @@ export function computeTwoWayReconciliation(
   expenses: Expense[]
 ): TwoWayReconciliationReport {
   const activeExpenses = expenses.filter(
-    (e) => !e.is_deleted && (e.type ?? "expense") === "expense"
+    (e) => !e.is_deleted && e.status === "confirmed" && e.match_status !== "ignored" && (e.type ?? "expense") !== "transfer"
   );
   const confirmedExpenseIds = new Set<string>();
   const statementResults: ReconciliationCandidate[] = new Array(txns.length);
@@ -297,28 +315,26 @@ export function computeTwoWayReconciliation(
   // Pass 0: Lock user-confirmed matches first
   for (let i = 0; i < txns.length; i++) {
     const txn = txns[i];
-    if (txn.match_status === "matched" && txn.matched_expense_id) {
-      const matched =
-        activeExpenses.find((e) => e.id === txn.matched_expense_id) ?? null;
-      if (matched) confirmedExpenseIds.add(matched.id);
-      if (txn.matched_expense_ids?.length) {
-        for (const id of txn.matched_expense_ids) confirmedExpenseIds.add(id);
-      }
-      const diff = matched
-        ? Number(Math.abs(txn.amount - matched.total_amount).toFixed(2))
-        : 0;
-      statementResults[i] = {
-        txn,
-        bestExpense: matched,
-        score: txn.match_score ?? 100,
-        amountDiff: diff,
-        reasonZh: txn.match_reason || "已确认匹配",
-        reasonEn: txn.match_reason || "Confirmed match",
-        bucket: "auto_matched",
-      };
-    } else {
-      openTxnIndices.push(i);
+    if (txn.match_status === "ignored") {
+      statementResults[i] = { txn, bestExpense: null, score: 0, amountDiff: 0, bucket: "ignored" };
+      continue;
     }
+    if (txn.match_status === "matched" && txn.matched_expense_id) {
+      const ids = [...new Set(txn.matched_expense_ids?.length ? txn.matched_expense_ids : [txn.matched_expense_id])];
+      const linked = ids.map((id) => activeExpenses.find((e) => e.id === id));
+      if (linked.every((e): e is Expense => Boolean(e && compatibleScope(txn, e) && directionMatches(txn, e) && !confirmedExpenseIds.has(e.id)))) {
+        for (const e of linked) confirmedExpenseIds.add(e.id);
+        const diff = Number(Math.abs(txn.amount - linked.reduce((sum, e) => sum + e.total_amount, 0)).toFixed(2));
+        statementResults[i] = {
+          txn, bestExpense: linked[0], comboExpenses: linked.length > 1 ? linked : undefined,
+          score: txn.match_score ?? 100, amountDiff: diff,
+          reasonZh: txn.match_reason || "已确认关联", reasonEn: txn.match_reason || "Confirmed match",
+          bucket: "auto_matched", confirmed: true,
+        };
+        continue;
+      }
+    }
+    openTxnIndices.push(i);
   }
 
   // Pass 1: Global optimal maximum-weight bipartite assignment over open txns x open expenses
@@ -348,8 +364,12 @@ export function computeTwoWayReconciliation(
       const { reasonZh, reasonEn } = explainMatch(txn, best, diff);
       matchedOrSuggestedExpenseIds.add(best.id);
 
+      const assignedWeight = weights[r][colIdx];
+      const ambiguous = weights[r].some((w, c) => c !== colIdx && w > 0 && w >= assignedWeight - 5) ||
+        weights.some((row, other) => other !== r && row[colIdx] > 0 && row[colIdx] >= assignedWeight - 5);
+      const sameAccount = Boolean(txn.account_id && txn.account_id === best.account_id);
       const bucket: ReconciliationCandidate["bucket"] =
-        score >= 80 && diff < 0.01
+        score >= 80 && diff < 0.01 && sameAccount && !ambiguous
           ? "auto_matched"
           : diff >= 0.01
             ? "amount_mismatch"
@@ -360,8 +380,8 @@ export function computeTwoWayReconciliation(
         bestExpense: best,
         score,
         amountDiff: diff,
-        reasonZh,
-        reasonEn,
+        reasonZh: ambiguous ? "存在相近候选，请核对" : reasonZh,
+        reasonEn: ambiguous ? "Similar candidates; review required" : reasonEn,
         bucket,
       };
     } else {
@@ -383,6 +403,8 @@ export function computeTwoWayReconciliation(
     const pool = activeExpenses.filter(
       (e) =>
         !matchedOrSuggestedExpenseIds.has(e.id) &&
+        compatibleScope(item.txn, e) && directionMatches(item.txn, e) &&
+        Boolean(item.txn.account_id && item.txn.account_id === e.account_id) &&
         dayDiff(item.txn.txn_time, e.transaction_date) <= 1 &&
         e.total_amount > 0 &&
         e.total_amount < item.txn.amount
@@ -396,7 +418,7 @@ export function computeTwoWayReconciliation(
         bestExpense: foundCombo[0],
         comboExpenses: foundCombo,
         score: 78,
-        amountDiff: 0,
+        amountDiff: Number(Math.abs(item.txn.amount - foundCombo.reduce((sum, e) => sum + e.total_amount, 0)).toFixed(2)),
         reasonZh: `组合匹配：${foundCombo.length} 张小票合计 = 1 笔账单`,
         reasonEn: `Combo match: ${foundCombo.length} receipts sum to 1 statement txn`,
         bucket: "pending_review",
@@ -417,8 +439,8 @@ export function computeTwoWayReconciliation(
     ledgerOnlyExpenses = activeExpenses.filter(
       (e) =>
         !matchedOrSuggestedExpenseIds.has(e.id) &&
-        e.match_status !== "matched" &&
-        e.match_status !== "ignored" &&
+        (e.type ?? "expense") === "expense" &&
+        txns.some((t) => t.match_status !== "ignored" && t.ledger_id === (e.ledger_id ?? "local-default")) &&
         e.transaction_date >= minDate &&
         e.transaction_date <= maxDate
     );

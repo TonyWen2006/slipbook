@@ -16,6 +16,8 @@ export interface RemoteExpenseRow {
   currency: string;
   fx_rate: number | null;
   base_amount: number | null;
+  base_currency: string | null;
+  fx_rate_date: string | null;
   category: string;
   category_id: string;
   subcategory_id: string | null;
@@ -61,6 +63,8 @@ export function toRemoteExpense(
     currency: exp.currency,
     fx_rate: exp.fx_rate ?? null,
     base_amount: exp.base_amount ?? null,
+    base_currency: exp.base_currency ?? null,
+    fx_rate_date: exp.fx_rate_date ?? null,
     category: exp.category,
     category_id: exp.category_id || `cat-${exp.category}`,
     subcategory_id: exp.subcategory_id ?? null,
@@ -111,6 +115,8 @@ export function fromRemoteExpense(row: any, local?: Expense): Expense {
       row.base_amount !== null && row.base_amount !== undefined
         ? Number(row.base_amount)
         : local?.base_amount,
+    base_currency: row.base_currency ?? undefined,
+    fx_rate_date: row.fx_rate_date ?? undefined,
     category: cat,
     category_id: String(row.category_id ?? local?.category_id ?? `cat-${cat}`),
     subcategory_id: row.subcategory_id ?? local?.subcategory_id ?? null,
@@ -130,6 +136,8 @@ export function fromRemoteExpense(row: any, local?: Expense): Expense {
     sync_status: "synced",
     is_deleted: Boolean(row.deleted_at),
     version: Number(row.version ?? local?.version ?? 1),
+    sync_base_version: Number(row.version ?? 1),
+    sync_base_updated_at: String(row.updated_at ?? ""),
     created_at: String(row.created_at ?? local?.created_at ?? ""),
     updated_at: String(row.updated_at ?? ""),
   };
@@ -204,4 +212,12 @@ export function resolveSyncMerge(
   }
 
   return { action: "keep_local", reason: "Local is already up to date" };
+}
+
+/** Existing remote records must never be overwritten without a known matching base. */
+export function canPushAgainstRemote(local: Expense, remote: Expense): boolean {
+  return local.user_id === remote.user_id &&
+    local.sync_base_version !== undefined &&
+    local.sync_base_version === remote.version &&
+    (!local.sync_base_updated_at || local.sync_base_updated_at === remote.updated_at);
 }

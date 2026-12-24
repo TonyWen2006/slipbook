@@ -1,5 +1,7 @@
 "use client";
 
+import { reportingAmount } from "@/lib/ledger-money";
+
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
@@ -91,6 +93,7 @@ export default function SettingsPage() {
     triggerSync,
     refreshRates,
     activeLedgerId,
+    userId,
   } = useLocalApp();
 
   const expenses =
@@ -100,10 +103,10 @@ export default function SettingsPage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId
           )
           .toArray(),
-      [activeLedgerId]
+      [activeLedgerId, userId]
     ) ?? [];
   const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
   const accounts =
@@ -113,7 +116,7 @@ export default function SettingsPage() {
   const rules =
     useLiveQuery(() => db.rules.orderBy("priority").toArray(), []) ?? [];
   const syncConflicts =
-    useLiveQuery(() => db.sync_conflicts.toArray(), []) ?? [];
+    useLiveQuery(() => db.sync_conflicts.filter((c) => c.remote_snapshot.user_id === userId).toArray(), [userId]) ?? [];
 
   const [storageEst, setStorageEst] = useState<{
     usageMB: number;
@@ -169,24 +172,29 @@ export default function SettingsPage() {
       map.set(acc.id, acc.opening_balance || 0);
     }
     for (const e of expenses) {
+      if (e.status !== "confirmed" || e.is_deleted) continue;
       const txType = e.type ?? "expense";
       const accId = e.account_id || "acc-octopus";
+      const account = accounts.find(a => a.id === accId);
+      if (!account) continue;
+      const amount = reportingAmount(e, account.currency, rates);
       if (txType === "expense") {
-        map.set(accId, (map.get(accId) ?? 0) - e.total_amount);
+        map.set(accId, (map.get(accId) ?? 0) - amount);
       } else if (txType === "income" || txType === "refund") {
-        map.set(accId, (map.get(accId) ?? 0) + e.total_amount);
+        map.set(accId, (map.get(accId) ?? 0) + amount);
       } else if (txType === "transfer") {
-        map.set(accId, (map.get(accId) ?? 0) - e.total_amount);
-        if (e.to_account_id) {
+        map.set(accId, (map.get(accId) ?? 0) - amount);
+        const destination = accounts.find(a => a.id === e.to_account_id);
+        if (e.to_account_id && destination) {
           map.set(
             e.to_account_id,
-            (map.get(e.to_account_id) ?? 0) + e.total_amount
+            (map.get(e.to_account_id) ?? 0) + reportingAmount(e, destination.currency, rates)
           );
         }
       }
     }
     return map;
-  }, [accounts, expenses]);
+  }, [accounts, expenses, rates]);
 
   const handleAddAccount = async () => {
     if (!newAccName.trim()) return;
@@ -296,7 +304,7 @@ export default function SettingsPage() {
     setExportingArchive(true);
     setRestoreNotice(null);
     try {
-      const manifest = await exportFullArchiveZip();
+      const manifest = await exportFullArchiveZip(userId);
       markTaskDone("first_backup");
       setRestoreNotice(
         lang === "en"
@@ -325,17 +333,23 @@ export default function SettingsPage() {
 
   const handleConfirmRestore = async (mode: "merge" | "replace") => {
     if (!pendingArchive) return;
-    const summary = await restoreFullArchive(
-      pendingArchive,
-      mode,
-      cloudSyncEnabled
-    );
-    setPendingArchive(null);
-    setRestoreNotice(
-      lang === "en"
-        ? `Restored (${mode}): ${summary.expensesRestored} expenses, ${summary.imagesRestored} images (${summary.imagesDeduplicated} duplicates skipped).`
-        : `恢复完成（${mode === "merge" ? "去重合并" : "覆盖恢复"}）：${summary.expensesRestored} 笔账单、${summary.imagesRestored} 张图片（跳过 ${summary.imagesDeduplicated} 张重复图）。`
-    );
+    if (!pendingArchive.checksumValid) return;
+    try {
+      const summary = await restoreFullArchive(
+        pendingArchive,
+        mode,
+        cloudSyncEnabled,
+        userId
+      );
+      setPendingArchive(null);
+      setRestoreNotice(
+        lang === "en"
+          ? `Restored (${mode}): ${summary.expensesRestored} expenses, ${summary.imagesRestored} images (${summary.imagesDeduplicated} duplicates skipped).`
+          : `恢复完成（${mode === "merge" ? "去重合并" : "覆盖恢复"}）：${summary.expensesRestored} 笔账单、${summary.imagesRestored} 张图片（跳过 ${summary.imagesDeduplicated} 张重复图）。`
+      );
+    } catch (error) {
+      setRestoreNotice(error instanceof Error ? error.message : "Restore failed safely.");
+    }
   };
 
   const handleResolveConflict = async (
@@ -350,6 +364,9 @@ export default function SettingsPage() {
       await db.expenses.put({
         ...c.local_snapshot,
         version: Math.max(c.local_snapshot.version ?? 1, c.remote_snapshot.version ?? 1) + 1,
+        sync_base_version: c.remote_snapshot.version,
+        sync_base_updated_at: c.remote_snapshot.updated_at,
+        user_id: c.remote_snapshot.user_id,
         sync_status: "pending",
         updated_at: new Date().toISOString(),
       });
@@ -359,10 +376,14 @@ export default function SettingsPage() {
 
   const handleSafeClearLocal = async () => {
     if (resetConfirmInput.trim() !== "DELETE") return;
-    if (expenses.length > 0) {
-      await exportFullArchiveZip();
+    try {
+      if (await db.expenses.filter(e => e.user_id !== "local" && e.user_id !== userId).count()) throw new Error("Other account records exist in this browser. Reset blocked.");
+      if (expenses.length > 0) await exportFullArchiveZip(userId);
+      await localClearAllData();
+    } catch (error) {
+      setRestoreNotice(error instanceof Error ? error.message : "Local reset failed.");
+      return;
     }
-    await localClearAllData();
     setShowResetConfirm(false);
     setResetConfirmInput("");
   };
@@ -543,6 +564,7 @@ export default function SettingsPage() {
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
+          <p className="text-xs text-muted-foreground">{lang === "en" ? "Cross-currency balances are estimates based on available exchange rates." : "跨币种账户余额按可用汇率估算。"}</p>
           <div className="divide-y divide-border rounded-lg border border-border">
             {accounts.map((acc) => (
               <div
@@ -1097,6 +1119,7 @@ export default function SettingsPage() {
               <div className="flex flex-wrap gap-2">
                 <Button
                   size="sm"
+                  disabled={!pendingArchive.checksumValid}
                   onClick={() => void handleConfirmRestore("merge")}
                   className="h-7 text-xs"
                 >
@@ -1107,6 +1130,7 @@ export default function SettingsPage() {
                 <Button
                   size="sm"
                   variant="outline"
+                  disabled={!pendingArchive.checksumValid || pendingArchive.invalidRowsSkipped > 0}
                   onClick={() => void handleConfirmRestore("replace")}
                   className="h-7 text-xs text-destructive border-destructive/30"
                 >

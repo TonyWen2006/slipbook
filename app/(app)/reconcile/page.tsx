@@ -53,7 +53,7 @@ import {
 } from "@/lib/monthly-close";
 import { exportReimbursementZip } from "@/lib/export-utils";
 import { applyRules } from "@/lib/rules-engine";
-import { db, localCreateExpense } from "@/lib/db/dexie";
+import { db, localCreateExpense, localDeleteExpense, localUpdateExpense } from "@/lib/db/dexie";
 import { convertAmount } from "@/lib/exchange-rates";
 import {
   formatMoney,
@@ -92,15 +92,15 @@ export default function ReconcilePage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId
           )
           .toArray(),
-      [activeLedgerId]
+      [activeLedgerId, userId]
     ) ?? [];
   const statementTxns =
     useLiveQuery(
-      () => db.statement_txns.orderBy("txn_time").reverse().toArray(),
-      []
+      () => db.statement_txns.orderBy("txn_time").reverse().filter((t) => t.ledger_id === activeLedgerId).toArray(),
+      [activeLedgerId]
     ) ?? [];
   const rules = useLiveQuery(() => db.rules.toArray(), []) ?? [];
   const monthlyClosures =
@@ -136,8 +136,9 @@ export default function ReconcilePage() {
         expenses,
         statementTxns,
         primaryCurrency,
+        rates,
       }),
-    [selectedMonth, expenses, statementTxns, primaryCurrency]
+    [selectedMonth, expenses, statementTxns, primaryCurrency, rates]
   );
 
   const closure = useMemo(
@@ -148,12 +149,12 @@ export default function ReconcilePage() {
   const reconciliation = summary.report.statementResults;
   const ledgerOnlyExpenses = summary.report.ledgerOnlyExpenses;
 
-  const autoMatched = reconciliation.filter((r) => r.bucket === "auto_matched");
+  const autoMatched = reconciliation.filter((r) => r.confirmed);
   const amountMismatches = reconciliation.filter(
     (r) => r.bucket === "amount_mismatch"
   );
   const pendingReview = reconciliation.filter(
-    (r) => r.bucket === "pending_review"
+    (r) => r.bucket === "pending_review" || (r.bucket === "auto_matched" && !r.confirmed)
   );
   const missingReceipts = reconciliation.filter(
     (r) => r.bucket === "unmatched" && r.txn.direction === "out"
@@ -255,12 +256,13 @@ export default function ReconcilePage() {
     const txnsToInsert: StatementTxn[] = freshRows.map((r) => ({
       ...r,
       id: crypto.randomUUID(),
-      ledger_id: "local-default",
+      ledger_id: activeLedgerId,
       account_id: targetAccountId,
       import_batch_id: batchId,
       created_at: now,
     }));
 
+    await db.transaction("rw", db.statement_txns, db.expenses, db.sync_queue, async () => {
     await db.statement_txns.bulkPut(txnsToInsert);
 
     if (mode === "direct_expenses") {
@@ -285,8 +287,9 @@ export default function ReconcilePage() {
 
         const exp = await localCreateExpense(
           {
+            ledger_id: activeLedgerId,
             type: txn.direction === "in" ? "income" : "expense",
-            account_id: applied.account_id || txn.account_id,
+            account_id: txn.account_id,
             merchant_name: txn.merchant,
             transaction_date: txn.txn_time,
             total_amount: txn.amount,
@@ -314,6 +317,7 @@ export default function ReconcilePage() {
       }
     }
 
+    });
     setLastBatchId(batchId);
     markTaskDone("first_import");
     setParsedPreview(null);
@@ -326,11 +330,11 @@ export default function ReconcilePage() {
 
   const handleUndoLastBatch = async () => {
     if (!lastBatchId) return;
-    await db.statement_txns
-      .where("import_batch_id")
-      .equals(lastBatchId)
-      .delete();
-    await db.expenses.where("import_batch_id").equals(lastBatchId).delete();
+    await db.transaction("rw", db.statement_txns, db.expenses, db.receipt_images, db.sync_queue, async () => {
+      const rows = await db.expenses.where("import_batch_id").equals(lastBatchId).toArray();
+      for (const row of rows) await localDeleteExpense(row.id, cloudSyncEnabled);
+      await db.statement_txns.where("import_batch_id").equals(lastBatchId).delete();
+    });
     setLastBatchId(null);
     setImportNotice(
       lang === "en" ? "Last import batch undone." : "已撤销上一次导入批次。"
@@ -343,16 +347,15 @@ export default function ReconcilePage() {
     score: number,
     reason?: string
   ) => {
-    await db.statement_txns.update(txnId, {
-      matched_expense_id: expenseIds[0],
-      matched_expense_ids: expenseIds,
-      match_reason: reason,
-      match_score: score,
-      match_status: "matched",
+    await db.transaction("rw", db.statement_txns, db.expenses, db.sync_queue, async () => {
+      for (const eid of expenseIds) {
+        if (!await localUpdateExpense(eid, {match_status: "matched"}, cloudSyncEnabled)) throw new Error("Missing expense");
+      }
+      await db.statement_txns.update(txnId, {
+        matched_expense_id: expenseIds[0], matched_expense_ids: expenseIds,
+        match_reason: reason, match_score: score, match_status: "matched",
+      });
     });
-    for (const eid of expenseIds) {
-      await db.expenses.update(eid, { match_status: "matched" });
-    }
   };
 
   const handleResolveMismatch = async (
@@ -362,32 +365,19 @@ export default function ReconcilePage() {
     score: number,
     reason?: string
   ) => {
-    if (useStatementAmount) {
-      const baseAmt = convertAmount(
-        txn.amount,
-        txn.currency,
-        primaryCurrency,
-        rates
-      );
-      await db.expenses.update(expenseId, {
-        total_amount: txn.amount,
-        base_amount: baseAmt,
-        match_status: "matched",
-        updated_at: new Date().toISOString(),
+    await db.transaction("rw", db.statement_txns, db.expenses, db.sync_queue, async () => {
+      if (!await localUpdateExpense(expenseId, {
+        ...(useStatementAmount ? {total_amount: txn.amount} : {}), match_status: "matched",
+      }, cloudSyncEnabled)) throw new Error("Missing expense");
+      await db.statement_txns.update(txn.id, {
+        matched_expense_id: expenseId, matched_expense_ids: [expenseId],
+        match_reason: reason, match_score: score, match_status: "matched",
       });
-    } else {
-      await db.expenses.update(expenseId, { match_status: "matched" });
-    }
-    await db.statement_txns.update(txn.id, {
-      matched_expense_id: expenseId,
-      match_reason: reason,
-      match_score: score,
-      match_status: "matched",
     });
   };
 
   const handleIgnoreLedgerOnly = async (expenseId: string) => {
-    await db.expenses.update(expenseId, { match_status: "ignored" });
+    await localUpdateExpense(expenseId, {match_status: "ignored"}, cloudSyncEnabled);
   };
 
   const handleLogMissingTxn = async (txn: StatementTxn) => {
@@ -409,8 +399,9 @@ export default function ReconcilePage() {
     );
     const exp = await localCreateExpense(
       {
-        type: "expense",
-        account_id: applied.account_id || txn.account_id,
+        ledger_id: activeLedgerId,
+        type: txn.direction === "in" ? "income" : "expense",
+        account_id: txn.account_id,
         merchant_name: txn.merchant,
         transaction_date: txn.txn_time,
         total_amount: txn.amount,
@@ -584,8 +575,8 @@ export default function ReconcilePage() {
             </div>
             <p className="text-sm">
               {lang === "en"
-                ? `${summary.totalCount} total, ${summary.matchedCount} matched (${summary.evidenceCoveragePct}%); ${summary.pendingCount} pending, including ${summary.missingReceiptCount} missing receipts (${formatMoney(summary.missingReceiptAmount, primaryCurrency)}).`
-                : `共 ${summary.totalCount} 笔，已对上 ${summary.matchedCount} 笔（覆盖率 ${summary.evidenceCoveragePct}%）；还有 ${summary.pendingCount} 笔待处理，其中 ${summary.missingReceiptCount} 笔缺少凭证，涉及 ${formatMoney(summary.missingReceiptAmount, primaryCurrency)}。`}
+                ? `${summary.totalCount} total, ${summary.matchedCount} ${summary.hasStatements ? "confirmed matches" : "with proof"} (${summary.evidenceCoveragePct}% proof coverage); ${summary.pendingCount} pending, including ${summary.missingReceiptCount} missing receipts (${formatMoney(summary.missingReceiptAmount, primaryCurrency)}).`
+                : `共 ${summary.totalCount} 笔，${summary.hasStatements ? "已确认关联" : "已有凭证"} ${summary.matchedCount} 笔（凭证覆盖率 ${summary.evidenceCoveragePct}%）；还有 ${summary.pendingCount} 笔待处理，其中 ${summary.missingReceiptCount} 笔缺少凭证，涉及 ${formatMoney(summary.missingReceiptAmount, primaryCurrency)}。`}
             </p>
           </div>
 
@@ -782,7 +773,7 @@ export default function ReconcilePage() {
               {lang === "en" ? "Missing Receipt" : "缺小票（仅账单有）"}
             </p>
             <p className="text-2xl font-semibold font-mono text-rose-600">
-              {missingReceipts.length}
+              {summary.missingReceiptCount}
             </p>
           </CardContent>
         </Card>

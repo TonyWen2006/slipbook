@@ -89,10 +89,10 @@ export default function ExpensesPage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId
           )
           .toArray(),
-      [activeLedgerId]
+      [activeLedgerId, userId]
     ) ?? [];
   const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
   const accountMap = useMemo(
@@ -204,6 +204,7 @@ export default function ExpensesPage() {
       return;
     }
 
+    try {
     await localCreateExpense(
       {
         ledger_id: activeLedgerId,
@@ -223,6 +224,10 @@ export default function ExpensesPage() {
       },
       { userId, cloudSyncEnabled }
     );
+    } catch {
+      setDrawerError(lang === "en" ? "Refund exceeds the remaining amount or the original expense is invalid." : "退款超过原支出剩余额度，或原记录无效。");
+      return;
+    }
     closeDetail();
   };
 

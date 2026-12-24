@@ -26,13 +26,6 @@ const QuickLogSchema = z.object({
 
 export async function POST(request: Request) {
   try {
-    const rateLimited = checkRateLimit(request, {
-      keyPrefix: "ai-quick-log",
-      limit: 40,
-      windowMs: 10 * 60 * 1000,
-    });
-    if (rateLimited) return rateLimited;
-
     if (!verifySameOrigin(request) || !verifyApiToken(request.headers.get("x-rt-token"))) {
       return NextResponse.json(
         { success: false, error: "Invalid or expired request token. Please refresh." },
@@ -53,12 +46,19 @@ export async function POST(request: Request) {
     const defaultCurrency =
       typeof body?.defaultCurrency === "string" ? body.defaultCurrency : "HKD";
 
-    if (!text) {
+    if (!text || text.length > 2000) {
       return NextResponse.json(
         { success: false, error: "Please enter a sentence like '午饭 45'." },
         { status: 400 }
       );
     }
+
+    const rateLimited = await checkRateLimit(request, {
+      keyPrefix: "ai-quick-log",
+      limit: 40,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (rateLimited) return rateLimited;
 
     const requestBody: Record<string, unknown> = {
       model: config.model,
@@ -88,6 +88,7 @@ Return ONLY JSON:
 
     const res = await fetch(`${config.baseUrl}/chat/completions`, {
       method: "POST",
+        signal: AbortSignal.timeout(20_000),
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${config.apiKey}`,

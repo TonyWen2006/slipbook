@@ -114,6 +114,13 @@ export function BatchExpenseEditor({
     }
 
     const payload: ExpenseFormValues[] = selectedRows.map((r) => ({
+      type: r.type ?? "expense",
+      account_id: r.account_id,
+      to_account_id: r.to_account_id,
+      subcategory_id: r.subcategory_id,
+      is_warranty: r.is_warranty,
+      warranty_months: r.warranty_months,
+      is_recurring: r.is_recurring,
       merchant_name: r.merchant_name.trim(),
       transaction_date: r.transaction_date || getTodayISO(),
       total_amount: Number(Number(r.total_amount).toFixed(2)),

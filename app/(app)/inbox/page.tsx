@@ -36,7 +36,7 @@ import { useLocalApp } from "@/lib/local-mode";
 
 export default function InboxPage() {
   const { lang } = useI18n();
-  const { activeLedgerId, cloudSyncEnabled, isOnline, triggerSync } =
+  const { activeLedgerId, userId, cloudSyncEnabled, isOnline, triggerSync } =
     useLocalApp();
 
   const drafts =
@@ -48,11 +48,11 @@ export default function InboxPage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId &&
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId &&
               e.status === "draft"
           )
           .toArray(),
-      [activeLedgerId]
+      [activeLedgerId, userId]
     ) ?? [];
 
   const [editingId, setEditingId] = useState<string | null>(null);

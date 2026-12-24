@@ -28,6 +28,8 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved === "en" || saved === "zh") {
+      // Hydrate from browser storage after the initial SSR-compatible render.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setLangState(saved);
       document.documentElement.lang = saved === "en" ? "en" : "zh-CN";
     }

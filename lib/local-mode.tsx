@@ -141,11 +141,11 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
   }, [installPromptEvent]);
 
   const setCloudSyncEnabled = useCallback((enabled: boolean) => {
-    setCloudSyncState(enabled);
+    setCloudSyncState(enabled && userId !== "local");
     if (typeof window !== "undefined") {
-      localStorage.setItem(CLOUD_SYNC_KEY, enabled ? "true" : "false");
+      localStorage.setItem(`${CLOUD_SYNC_KEY}:${userId}`, enabled ? "true" : "false");
     }
-  }, []);
+  }, [userId]);
 
   const setPrimaryCurrency = useCallback((c: Currency) => {
     setPrimaryCurrencyState(c);
@@ -161,14 +161,14 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
             pushed: 0,
             pulled: 0,
             conflicts: 0,
-            extractedOffline: await processOfflineExtractions(),
+            extractedOffline: await processOfflineExtractions(userId, onboarding.sandbox ? SANDBOX_LEDGER_ID : REAL_LEDGER_ID),
           };
       setLastSyncedAt(getLastSyncedAt());
       return result;
     } finally {
       setSyncing(false);
     }
-  }, [cloudSyncEnabled]);
+  }, [cloudSyncEnabled, userId, onboarding.sandbox]);
 
   const refreshRates = useCallback(async () => {
     const updated = await refreshExchangeRates(true);
@@ -202,10 +202,6 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
     setRates(cached.rates);
     setRatesDate(cached.date);
 
-    const savedSync = localStorage.getItem(CLOUD_SYNC_KEY);
-    if (savedSync === "true") {
-      setCloudSyncState(true);
-    }
 
     void ensureSeedData();
     requestPersistentStorage().then(setStoragePersisted);
@@ -221,9 +217,7 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
         if (data.user) {
           setUserId(data.user.id);
           setUserEmail(data.user.email ?? null);
-          if (savedSync === null) {
-            setCloudSyncState(true);
-          }
+          setCloudSyncState(localStorage.getItem(`${CLOUD_SYNC_KEY}:${data.user.id}`) === "true");
         }
       });
 
@@ -233,6 +227,7 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
         if (session?.user) {
           setUserId(session.user.id);
           setUserEmail(session.user.email ?? null);
+          setCloudSyncState(localStorage.getItem(`${CLOUD_SYNC_KEY}:${session.user.id}`) === "true");
         } else {
           setUserId("local");
           setUserEmail(null);

@@ -1,6 +1,8 @@
 "use client";
 
 import Dexie, { type Table } from "dexie";
+import { allocateAmount, createFxSnapshot } from "@/lib/ledger-money";
+import { getCachedExchangeRates, getPrimaryCurrency } from "@/lib/exchange-rates";
 import type {
   Account,
   BudgetRecord,
@@ -10,6 +12,7 @@ import type {
   Expense,
   ExpenseCategory,
   ExpenseInput,
+  ExpenseItem,
   ExtractionCacheEntry,
   MonthlyClosure,
   RuleRecord,
@@ -245,6 +248,37 @@ export async function cleanupOrphanImages(): Promise<number> {
   return orphanIds.length;
 }
 
+function currentFxSnapshot(amount: number, currency: Currency) {
+  const cached = getCachedExchangeRates();
+  return createFxSnapshot(amount, currency, getPrimaryCurrency(), cached.rates, cached.date);
+}
+
+/** Never replace an already-synced or linked receipt with unrelated rows. */
+export async function localSplitExpense(id: string, groups: {category: ExpenseCategory; items: ExpenseItem[]}[], owner: string, cloudSyncEnabled: boolean): Promise<void> {
+  if (cloudSyncEnabled) throw new Error("Category split is currently available for local-only records.");
+  await db.transaction("rw", db.expenses, db.statement_txns, async () => {
+    const original = await db.expenses.get(id);
+    if (!original || original.is_deleted || original.status !== "confirmed" || (original.type ?? "expense") !== "expense" ||
+      original.sync_status !== "local_only" || original.sync_base_version !== undefined || original.receipt_image_path ||
+      (original.user_id !== owner && original.user_id !== "local") || original.match_status === "matched")
+      throw new Error("This record cannot safely be split.");
+    const linked = await db.statement_txns.filter(t => t.matched_expense_id === id || (t.matched_expense_ids ?? []).includes(id)).count();
+    const refunds = await db.expenses.filter(e => e.parent_id === id && !e.is_deleted).count();
+    if (linked || refunds || groups.length < 2) throw new Error("Remove linked transactions before splitting.");
+    if (JSON.stringify(groups.flatMap(g => g.items).map(i => JSON.stringify(i)).sort()) !== JSON.stringify(original.items.map(i => JSON.stringify(i)).sort())) throw new Error("Receipt items changed; reopen the receipt.");
+    const weights = groups.map(g => g.items.reduce((sum, item) => sum + item.total_price, 0));
+    const totals = allocateAmount(original.total_amount, weights);
+    const bases = original.base_amount !== undefined ? allocateAmount(original.base_amount, weights) : [];
+    const now = new Date().toISOString();
+    await db.expenses.bulkAdd(groups.map((group, i) => ({
+      ...original, id: crypto.randomUUID(), category: group.category, category_id: 'cat-' + group.category,
+      subcategory_id: null, items: group.items, total_amount: totals[i], base_amount: bases[i],
+      notes: [original.notes, "Split from " + id].filter(Boolean).join("\n"), version: 1, created_at: now, updated_at: now,
+    })));
+    await db.expenses.delete(id);
+  });
+}
+
 export async function localCreateExpense(
   input: Omit<ExpenseInput, "receipt_image_path" | "local_image_id">,
   options?: {
@@ -270,9 +304,10 @@ export async function localCreateExpense(
     localImageId = savedImg.id;
   }
 
+  const syncAllowed = options?.cloudSyncEnabled && input.ledger_id !== "sandbox";
   const syncStatus = options?.pendingExtract
     ? "pending_extract"
-    : options?.cloudSyncEnabled
+    : syncAllowed
       ? "pending"
       : "local_only";
 
@@ -288,8 +323,7 @@ export async function localCreateExpense(
     transaction_date: input.transaction_date,
     total_amount: input.total_amount,
     currency: input.currency,
-    fx_rate: input.fx_rate,
-    base_amount: input.base_amount,
+    ...currentFxSnapshot(input.total_amount, input.currency),
     category: input.category,
     category_id: input.category_id || `cat-${input.category}`,
     subcategory_id: input.subcategory_id ?? null,
@@ -314,6 +348,15 @@ export async function localCreateExpense(
   };
 
   await db.transaction("rw", db.expenses, db.sync_queue, async () => {
+    if (expense.type === "refund" && expense.parent_id) {
+      const parent = await db.expenses.get(expense.parent_id);
+      if (!parent || parent.is_deleted || parent.status !== "confirmed" || (parent.type ?? "expense") !== "expense" ||
+        parent.currency !== expense.currency || (parent.ledger_id || "local-default") !== expense.ledger_id ||
+        (parent.user_id !== expense.user_id && parent.user_id !== "local") ||
+        (parent.account_id || "acc-octopus") !== expense.account_id) throw new Error("Invalid refund source");
+      const refunded = (await db.expenses.filter(e => e.parent_id === parent.id && e.type === "refund" && !e.is_deleted && e.status === "confirmed").toArray()).reduce((sum, e) => sum + Math.round(e.total_amount * 100), 0);
+      if (Math.round(expense.total_amount * 100) <= 0 || refunded + Math.round(expense.total_amount * 100) > Math.round(parent.total_amount * 100)) throw new Error("Refund exceeds the remaining original expense");
+    }
     await db.expenses.put(expense);
     if (syncStatus === "pending" || syncStatus === "pending_extract") {
       await db.sync_queue.add({
@@ -355,7 +398,7 @@ export async function localCreateBatchExpenses(
     localImageId = savedImg.id;
   }
 
-  const syncStatus = options?.cloudSyncEnabled ? "pending" : "local_only";
+  const syncStatus = options?.cloudSyncEnabled && inputs.every((input) => input.ledger_id !== "sandbox") ? "pending" : "local_only";
 
   const records: Expense[] = inputs.map((input) => ({
     id: crypto.randomUUID(),
@@ -369,8 +412,7 @@ export async function localCreateBatchExpenses(
     transaction_date: input.transaction_date,
     total_amount: input.total_amount,
     currency: input.currency,
-    fx_rate: input.fx_rate,
-    base_amount: input.base_amount,
+    ...currentFxSnapshot(input.total_amount, input.currency),
     category: input.category,
     category_id: input.category_id || `cat-${input.category}`,
     subcategory_id: input.subcategory_id ?? null,
@@ -421,14 +463,19 @@ export async function localUpdateExpense(
   if (!existing) return null;
 
   const now = new Date().toISOString();
+  const amount = updates.total_amount ?? existing.total_amount;
+  const currency = updates.currency ?? existing.currency;
+  const changed = amount !== existing.total_amount || currency !== existing.currency;
+  const fx = changed ? currentFxSnapshot(amount, currency) : { base_currency: existing.base_currency, base_amount: existing.base_amount, fx_rate: existing.fx_rate, fx_rate_date: existing.fx_rate_date };
   const updated: Expense = {
     ...existing,
     ...updates,
+    ...fx,
     category_id: updates.category
       ? `cat-${updates.category}`
       : existing.category_id,
     version: (existing.version ?? 1) + 1,
-    sync_status: cloudSyncEnabled ? "pending" : existing.sync_status,
+    sync_status: existing.sync_status === "pending_extract" && updates.status !== "confirmed" ? "pending_extract" : (cloudSyncEnabled || existing.sync_status === "synced" ? "pending" : "local_only"),
     updated_at: now,
   };
 

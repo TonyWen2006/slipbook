@@ -2,14 +2,17 @@
 
 import { db, getLocalImageBlob } from "@/lib/db/dexie";
 import {
+  canPushAgainstRemote,
   fromRemoteExpense,
   resolveSyncMerge,
   toRemoteExpense,
 } from "@/lib/db/sync-mapper";
 import { fetchAiEndpoint } from "@/lib/api-client";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
-import type { ReceiptExtractionResult } from "@/lib/types/expense";
+import type { Expense, ReceiptExtractionResult } from "@/lib/types/expense";
 import { getTodayISO } from "@/lib/types/expense";
+import { createFxSnapshot } from "@/lib/ledger-money";
+import { getCachedExchangeRates, getPrimaryCurrency } from "@/lib/exchange-rates";
 
 const LAST_SYNCED_KEY = "rt_last_synced_at_v2";
 const LAST_SYNCED_CURSOR_KEY = "rt_last_synced_cursor_v3";
@@ -21,10 +24,10 @@ interface SyncCursor {
   id: string;
 }
 
-function getSyncCursor(): SyncCursor | null {
+function getSyncCursor(userId: string): SyncCursor | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = localStorage.getItem(LAST_SYNCED_CURSOR_KEY);
+    const raw = localStorage.getItem(`${LAST_SYNCED_CURSOR_KEY}:${userId}`);
     if (raw) {
       const parsed = JSON.parse(raw) as SyncCursor;
       if (parsed?.updated_at && parsed?.id) return parsed;
@@ -32,16 +35,13 @@ function getSyncCursor(): SyncCursor | null {
   } catch {
     // ignore
   }
-  const legacyTs = localStorage.getItem(LAST_SYNCED_KEY);
-  if (legacyTs) {
-    return { updated_at: legacyTs, id: "00000000-0000-0000-0000-000000000000" };
-  }
+
   return null;
 }
 
-function saveSyncCursor(cursor: SyncCursor): void {
+function saveSyncCursor(userId: string, cursor: SyncCursor): void {
   if (typeof window === "undefined") return;
-  localStorage.setItem(LAST_SYNCED_CURSOR_KEY, JSON.stringify(cursor));
+  localStorage.setItem(`${LAST_SYNCED_CURSOR_KEY}:${userId}`, JSON.stringify(cursor));
   localStorage.setItem(LAST_SYNCED_KEY, cursor.updated_at);
 }
 
@@ -58,12 +58,13 @@ export function getLastSyncedAt(): string | null {
   return localStorage.getItem(LAST_SYNCED_KEY);
 }
 
-export async function processOfflineExtractions(): Promise<number> {
+export async function processOfflineExtractions(userId = "local", ledgerId = "local-default"): Promise<number> {
   if (typeof navigator !== "undefined" && !navigator.onLine) return 0;
 
   const pending = await db.expenses
     .where("sync_status")
     .equals("pending_extract")
+    .filter((e) => (e.ledger_id ?? "local-default") === ledgerId && (e.user_id === "local" || e.user_id === userId))
     .toArray();
 
   let count = 0;
@@ -83,21 +84,38 @@ export async function processOfflineExtractions(): Promise<number> {
       const list: ReceiptExtractionResult[] = json.data?.expenses ?? [];
       if (list.length === 0) continue;
 
-      const first = list[0];
-      await db.expenses.update(exp.id, {
-        merchant_name: first.merchant_name || exp.merchant_name,
-        transaction_date: first.date || exp.transaction_date || getTodayISO(),
-        total_amount: first.total_amount > 0 ? first.total_amount : exp.total_amount,
-        currency: first.currency || exp.currency,
-        category: first.category || exp.category,
-        items: first.items?.length ? first.items : exp.items,
-        is_warranty: Boolean(first.is_warranty),
-        warranty_months: first.warranty_months || (first.is_warranty ? 12 : 0),
-        status: "draft", // Lands in Review Queue for user confirmation
-        sync_status: exp.user_id !== "local" ? "pending" : "local_only",
-        updated_at: new Date().toISOString(),
+      const cached = getCachedExchangeRates();
+      const now = new Date().toISOString();
+      // The original receipt remains shared by all extracted rows. Recheck inside
+      // the transaction so a second tab/retry cannot duplicate confirmed results.
+      const created = await db.transaction("rw", db.expenses, db.sync_queue, async () => {
+        const current = await db.expenses.get(exp.id);
+        if (!current || current.sync_status !== "pending_extract") return 0;
+        const rows = list.map((item, index) => ({
+          ...current,
+          id: index === 0 ? current.id : crypto.randomUUID(),
+          type: item.is_refund ? "refund" as const : "expense" as const,
+          merchant_name: item.merchant_name || current.merchant_name,
+          transaction_date: item.date || current.transaction_date || getTodayISO(),
+          total_amount: item.total_amount,
+          currency: item.currency,
+          ...createFxSnapshot(item.total_amount, item.currency, getPrimaryCurrency(), cached.rates, cached.date),
+          category: item.category,
+          category_id: `cat-${item.category}`,
+          items: item.items,
+          is_warranty: Boolean(item.is_warranty),
+          warranty_months: item.warranty_months || 0,
+          status: "draft" as const,
+          sync_status: "local_only" as const,
+          tags: [...new Set([...current.tags.filter((tag) => tag !== "offline-pending"), "offline-reviewed", ...(item.confidence !== "high" || item.uncertain_fields.length ? ["low-confidence"] : [])])],
+          created_at: index === 0 ? current.created_at : now,
+          updated_at: now,
+        }));
+        await db.expenses.bulkPut(rows);
+        await db.sync_queue.where("entity_id").equals(current.id).delete();
+        return rows.length;
       });
-      count++;
+      count += created;
     } catch {
       // Retain pending_extract for next retry
     }
@@ -112,8 +130,14 @@ export async function processOfflineExtractions(): Promise<number> {
  * - Deletes sync_queue items only after individual success (never unconditional clear)
  * - Advances cursor using MAX server updated_at (immune to client clock skew)
  */
-export async function syncWithSupabase(): Promise<SyncResult> {
-  const extractedOffline = await processOfflineExtractions();
+let syncInFlight: Promise<SyncResult> | null = null;
+export function syncWithSupabase(): Promise<SyncResult> {
+  if (!syncInFlight) syncInFlight = performSync().finally(() => { syncInFlight = null; });
+  return syncInFlight;
+}
+
+async function performSync(): Promise<SyncResult> {
+  let extractedOffline = 0;
 
   if (!isSupabaseConfigured()) {
     return { pushed: 0, pulled: 0, conflicts: 0, extractedOffline };
@@ -131,76 +155,73 @@ export async function syncWithSupabase(): Promise<SyncResult> {
     return { pushed: 0, pulled: 0, conflicts: 0, extractedOffline };
   }
 
+  extractedOffline = await processOfflineExtractions(user.id);
   let pushed = 0;
   let pulled = 0;
   let conflicts = 0;
 
   try {
-    // 1. Push local pending or local_only expenses
-    const toPush = await db.expenses
-      .filter((e) => e.sync_status === "pending" || e.sync_status === "local_only")
-      .toArray();
-
+    const recordConflict = async (local: Expense, remote: Expense, reason: string) => {
+      await db.sync_conflicts.put({ id: `conflict-${local.id}`, expense_id: local.id,
+        local_snapshot: local, remote_snapshot: remote, reason, detected_at: new Date().toISOString() });
+      conflicts++;
+    };
+    // Check server state BEFORE any mutation. Conditional version + timestamp
+    // update prevents races with another device between read and write.
+    const toPush = await db.expenses.filter((e) =>
+      (e.ledger_id ?? "local-default") !== "sandbox" &&
+      (e.user_id === user.id || e.user_id === "local") &&
+      (e.sync_status === "pending" || e.sync_status === "local_only") &&
+      e.status === "confirmed"
+    ).toArray();
     for (const exp of toPush) {
-      if (exp.is_deleted) {
-        // Soft-delete tombstone so other devices pull the deletion instead of resurrecting it
-        const { error: delErr } = await supabase
-          .from("expenses")
-          .update({
-            deleted_at: new Date().toISOString(),
-            version: (exp.version ?? 1) + 1,
-          })
-          .eq("id", exp.id);
-        if (!delErr) {
-          if (exp.receipt_image_path) {
-            await supabase.storage
-              .from(RECEIPT_BUCKET)
-              .remove([exp.receipt_image_path]);
-          }
-          await db.expenses.delete(exp.id);
-          await db.sync_queue.where("entity_id").equals(exp.id).delete();
-          pushed++;
-        }
-        continue;
-      }
-
-      let remoteImagePath = exp.receipt_image_path;
-      if (!remoteImagePath && exp.local_image_id) {
-        const blob = await getLocalImageBlob(exp.local_image_id);
-        if (blob) {
-          const ym = (exp.transaction_date || getTodayISO()).slice(0, 7);
-          const ext = blob.type.includes("jpeg") ? "jpg" : "webp";
-          const candidatePath = `${user.id}/${ym}/${exp.id}.${ext}`;
-          const { error: upErr } = await supabase.storage
-            .from(RECEIPT_BUCKET)
-            .upload(candidatePath, blob, {
-              contentType: blob.type || "image/webp",
-              upsert: true,
-            });
-          if (!upErr) {
-            remoteImagePath = candidatePath;
-          }
+      if (await db.sync_conflicts.get(`conflict-${exp.id}`)) continue;
+      const { data: remoteRow, error: readError } = await supabase.from("expenses").select("*").eq("id", exp.id).eq("user_id", user.id).maybeSingle();
+      if (readError) throw new Error(readError.message);
+      if (remoteRow) {
+        const remote = fromRemoteExpense(remoteRow, exp);
+        if (!canPushAgainstRemote(exp, remote)) {
+          await recordConflict(exp, remote, "Server changed or local base version is unknown");
+          continue;
         }
       }
-
-      const payload = toRemoteExpense(exp, user.id, remoteImagePath);
-      const { error: upsertErr } = await supabase
-        .from("expenses")
-        .upsert(payload);
-
-      if (!upsertErr) {
-        await db.expenses.update(exp.id, {
-          user_id: user.id,
-          receipt_image_path: remoteImagePath,
-          sync_status: "synced",
+      if (exp.is_deleted && !remoteRow) {
+        await db.transaction("rw", db.expenses, db.sync_queue, async () => {
+          await db.expenses.delete(exp.id); await db.sync_queue.where("entity_id").equals(exp.id).delete();
         });
-        await db.sync_queue.where("entity_id").equals(exp.id).delete();
-        pushed++;
+        pushed++; continue;
       }
+      let remoteImagePath = exp.receipt_image_path;
+      if (!exp.is_deleted && !remoteImagePath && exp.local_image_id) {
+        const blob = await getLocalImageBlob(exp.local_image_id);
+        if (!blob) throw new Error("Receipt image unavailable; transaction remains pending.");
+        const ym = (exp.transaction_date || getTodayISO()).slice(0, 7);
+        const ext = blob.type.includes("jpeg") ? "jpg" : "webp";
+        const candidatePath = `${user.id}/${ym}/${exp.id}.${ext}`;
+        const { error: upErr } = await supabase.storage.from(RECEIPT_BUCKET).upload(candidatePath, blob, { contentType: blob.type || "image/webp", upsert: true });
+        if (upErr) throw new Error(upErr.message);
+        remoteImagePath = candidatePath;
+      }
+      const payload = toRemoteExpense(exp, user.id, remoteImagePath);
+      const result = remoteRow
+        ? await supabase.from("expenses").update({ ...payload, version: Math.max(payload.version, Number(remoteRow.version) + 1) }).eq("id", exp.id).eq("user_id", user.id).eq("version", remoteRow.version).eq("updated_at", remoteRow.updated_at).select("*").maybeSingle()
+        : await supabase.from("expenses").insert(payload).select("*").single();
+      if (result.error) throw new Error(result.error.message);
+      if (!result.data) throw new Error("Concurrent server update detected; retry to review conflict.");
+      const saved = fromRemoteExpense(result.data, exp);
+      await db.transaction("rw", db.expenses, db.sync_queue, async () => {
+        const current = await db.expenses.get(exp.id);
+        // Preserve a local edit made while the network request was running.
+        if (!current || current.version !== exp.version || current.updated_at !== exp.updated_at) return;
+        if (exp.is_deleted) await db.expenses.delete(exp.id);
+        else await db.expenses.put({ ...saved, user_id: user.id, local_image_id: exp.local_image_id });
+        await db.sync_queue.where("entity_id").equals(exp.id).delete();
+      });
+      pushed++;
     }
 
     // 2. Pull remote changes incrementally with composite (updated_at, id) keyset pagination
-    let cursor = getSyncCursor();
+    let cursor = getSyncCursor(user.id);
     let keepPaging = true;
     let pageGuard = 0;
 
@@ -209,6 +230,7 @@ export async function syncWithSupabase(): Promise<SyncResult> {
       let pullQuery = supabase
         .from("expenses")
         .select("*")
+        .eq("user_id", user.id)
         .order("updated_at", { ascending: true })
         .order("id", { ascending: true })
         .limit(PULL_PAGE_SIZE);
@@ -239,7 +261,9 @@ export async function syncWithSupabase(): Promise<SyncResult> {
         }
 
         const local = await db.expenses.get(remoteId);
+        if (row.ledger_id === "sandbox" || (local && local.user_id !== user.id && local.user_id !== "local")) continue;
         const remoteExp = fromRemoteExpense(row, local);
+        if (local && await db.sync_conflicts.get(`conflict-${local.id}`)) continue;
         const remoteDeleted = Boolean(row.deleted_at);
         const decision = resolveSyncMerge(local, remoteExp, remoteDeleted);
 
@@ -263,7 +287,7 @@ export async function syncWithSupabase(): Promise<SyncResult> {
       }
 
       if (cursor) {
-        saveSyncCursor(cursor);
+        saveSyncCursor(user.id, cursor);
       }
       keepPaging = batch.length >= PULL_PAGE_SIZE;
     }

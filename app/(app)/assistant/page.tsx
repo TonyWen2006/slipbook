@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { db } from "@/lib/db/dexie";
 import { fetchAiEndpoint } from "@/lib/api-client";
-import { convertAmount } from "@/lib/exchange-rates";
+import { netReportingAmount, reportingAmount } from "@/lib/ledger-money";
 import {
   CATEGORY_BADGE_STYLES,
   formatMoney,
@@ -37,7 +37,7 @@ interface QueryFilter {
 
 export default function AssistantPage() {
   const { t, lang } = useI18n();
-  const { primaryCurrency, rates, isOnline, activeLedgerId } = useLocalApp();
+  const { primaryCurrency, rates, isOnline, activeLedgerId, userId } = useLocalApp();
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -90,8 +90,8 @@ export default function AssistantPage() {
       const all = await db.expenses
         .filter(
           (e) =>
-            !e.is_deleted &&
-            (e.ledger_id || "local-default") === activeLedgerId
+            !e.is_deleted && e.status === "confirmed" && (e.type ?? "expense") !== "income" && e.type !== "transfer" &&
+            (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId
         )
         .toArray();
 
@@ -123,14 +123,14 @@ export default function AssistantPage() {
       matched = matched.sort((a, b) => {
         if (sortBy === "amount_desc") {
           return (
-            convertAmount(b.total_amount, b.currency, primaryCurrency, rates) -
-            convertAmount(a.total_amount, a.currency, primaryCurrency, rates)
+            reportingAmount(b, primaryCurrency, rates) -
+            reportingAmount(a, primaryCurrency, rates)
           );
         }
         if (sortBy === "amount_asc") {
           return (
-            convertAmount(a.total_amount, a.currency, primaryCurrency, rates) -
-            convertAmount(b.total_amount, b.currency, primaryCurrency, rates)
+            reportingAmount(a, primaryCurrency, rates) -
+            reportingAmount(b, primaryCurrency, rates)
           );
         }
         return b.transaction_date.localeCompare(a.transaction_date);
@@ -141,7 +141,7 @@ export default function AssistantPage() {
           .reduce(
             (sum, e) =>
               sum +
-              convertAmount(e.total_amount, e.currency, primaryCurrency, rates),
+              netReportingAmount(e, primaryCurrency, rates),
             0
           )
           .toFixed(2)
@@ -160,6 +160,7 @@ export default function AssistantPage() {
           amount: e.total_amount,
           currency: e.currency,
           category: e.category,
+          type: e.type ?? "expense",
         })),
       };
 

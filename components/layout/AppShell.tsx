@@ -46,6 +46,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     syncing,
     isSandbox,
     activeLedgerId,
+    userId,
     onboarding,
     isStandalonePwa,
     isIOSDevice,
@@ -61,11 +62,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         db.expenses
           .filter(
             (e) =>
-              (e.ledger_id || "local-default") === activeLedgerId &&
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId &&
               (e.sync_status === "pending" || e.sync_status === "pending_extract")
           )
           .count(),
-      [activeLedgerId]
+      [activeLedgerId, userId]
     ) ?? 0;
 
   const draftCount =
@@ -75,11 +76,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId &&
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId &&
               e.status === "draft"
           )
           .count(),
-      [activeLedgerId]
+      [activeLedgerId, userId]
     ) ?? 0;
 
   useEffect(() => {
@@ -87,6 +88,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     const prefersDark =
       saved === "dark" ||
       (!saved && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+    // Hydration reads persisted browser-only theme; a second render is intentional.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setDarkMode(prefersDark);
     document.documentElement.classList.toggle("dark", prefersDark);
   }, []);

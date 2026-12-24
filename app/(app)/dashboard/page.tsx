@@ -32,6 +32,7 @@ import { db } from "@/lib/db/dexie";
 import { fetchAiEndpoint } from "@/lib/api-client";
 import { seedSampleExpenses } from "@/lib/sample-data";
 import { convertAmount } from "@/lib/exchange-rates";
+import { reportingAmount, netReportingAmount } from "@/lib/ledger-money";
 import { computeBudgetForecast } from "@/lib/budget-forecast";
 import { computeMonthlyCloseSummary } from "@/lib/monthly-close";
 import { TermTip } from "@/components/onboarding/TermTip";
@@ -50,7 +51,6 @@ import {
   CATEGORY_BADGE_STYLES,
   CATEGORY_COLORS,
   formatMoney,
-  getNetSpendingContribution,
   type Expense,
   type ExpenseCategory,
 } from "@/lib/types/expense";
@@ -68,6 +68,7 @@ export default function DashboardPage() {
     isOnline,
     isOfflineFx,
     activeLedgerId,
+    userId,
     onboarding,
   } = useLocalApp();
 
@@ -85,16 +86,16 @@ export default function DashboardPage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId &&
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId &&
               e.status !== "draft"
           )
           .toArray(),
-      [activeLedgerId]
+      [activeLedgerId, userId]
     ) ?? [];
 
   const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
   const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
-  const statementTxns = useLiveQuery(() => db.statement_txns.toArray(), []) ?? [];
+  const statementTxns = useLiveQuery(() => db.statement_txns.filter((t) => t.ledger_id === activeLedgerId).toArray(), [activeLedgerId]) ?? [];
   const monthlyClosures = useLiveQuery(() => db.monthly_closures.toArray(), []) ?? [];
   const reports =
     useLiveQuery(() => db.reports.orderBy("created_at").reverse().toArray(), []) ??
@@ -117,24 +118,14 @@ export default function DashboardPage() {
         expenses: allExpenses,
         statementTxns,
         primaryCurrency,
+        rates,
       }),
-    [currentMonthKey, allExpenses, statementTxns, primaryCurrency]
+    [currentMonthKey, allExpenses, statementTxns, primaryCurrency, rates]
   );
 
   const toPrimary = React.useCallback(
     (e: Expense, signed = true) => {
-      const base =
-        e.currency === primaryCurrency
-          ? e.total_amount
-          : e.base_amount !== undefined && e.base_amount > 0
-            ? e.base_amount
-            : convertAmount(e.total_amount, e.currency, primaryCurrency, rates);
-      if (!signed) return Math.abs(base);
-      const contrib = getNetSpendingContribution({
-        type: e.type,
-        total_amount: base,
-      });
-      return contrib;
+      return signed ? netReportingAmount(e, primaryCurrency, rates) : Math.abs(reportingAmount(e, primaryCurrency, rates));
     },
     [primaryCurrency, rates]
   );
@@ -577,8 +568,8 @@ export default function DashboardPage() {
             </div>
             <p className="text-sm font-medium leading-snug">
               {lang === "en"
-                ? `${monthlyClose.monthLabelEn}: ${monthlyClose.totalCount} ${monthlyClose.hasStatements ? "statement txns" : "expenses"}, ${monthlyClose.matchedCount} matched; ${monthlyClose.pendingCount} pending (${monthlyClose.missingReceiptCount} without receipts, ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}).`
-                : `${monthlyClose.monthLabelZh}：${monthlyClose.hasStatements ? "账单" : "记录"}共 ${monthlyClose.totalCount} 笔，已对上 ${monthlyClose.matchedCount} 笔；还有 ${monthlyClose.pendingCount} 笔待处理，其中 ${monthlyClose.missingReceiptCount} 笔缺少凭证，涉及 ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}。`}
+                ? `${monthlyClose.monthLabelEn}: ${monthlyClose.totalCount} ${monthlyClose.hasStatements ? "statement txns" : "expenses"}, ${monthlyClose.matchedCount} ${monthlyClose.hasStatements ? "confirmed matches" : "with proof"}; ${monthlyClose.pendingCount} pending (${monthlyClose.missingReceiptCount} without receipts, ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}).`
+                : `${monthlyClose.monthLabelZh}：${monthlyClose.hasStatements ? "账单" : "记录"}共 ${monthlyClose.totalCount} 笔，${monthlyClose.hasStatements ? "已确认关联" : "已有凭证"} ${monthlyClose.matchedCount} 笔；还有 ${monthlyClose.pendingCount} 笔待处理，其中 ${monthlyClose.missingReceiptCount} 笔缺少凭证，涉及 ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}。`}
             </p>
           </div>
           <Button

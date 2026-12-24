@@ -1,4 +1,6 @@
 import { NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+import { createHash } from "node:crypto";
 
 interface Bucket {
   timestamps: number[];
@@ -19,10 +21,31 @@ function getDailyCap(): number {
  * Lightweight sliding-window per-IP rate limiter + daily global spend guard
  * for public extraction/query endpoints.
  */
-export function checkRateLimit(
+export async function checkRateLimit(
   request: Request,
-  options: { keyPrefix: string; limit: number; windowMs: number }
-): NextResponse | null {
+  options: { keyPrefix: string; limit: number; windowMs: number; paid?: boolean }
+): Promise<NextResponse | null> {
+  const paid = options.paid ?? !["api-token", "quick-ingest"].includes(options.keyPrefix);
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  if (key && url) {
+    const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || request.headers.get("x-real-ip") || "unknown";
+    const bucket = options.keyPrefix + ":" + createHash("sha256").update(ip).digest("hex");
+    try {
+      const client = createClient(url, key, {auth: {persistSession: false, autoRefreshToken: false}});
+      const {data, error} = await client.rpc("consume_slipbook_quota", {
+        bucket, window_seconds: Math.ceil(options.windowMs / 1000), max_requests: options.limit,
+        daily_cap: paid ? Math.floor(getDailyCap()) : 0,
+      });
+      if (error) throw new Error(error.message);
+      return data === true ? null : NextResponse.json({success: false, error: "API quota reached. Please try again later."}, {status: 429, headers: {"Retry-After": "60"}});
+    } catch {
+      return NextResponse.json({success: false, error: "Quota service temporarily unavailable."}, {status: 503});
+    }
+  }
+  if (paid && process.env.NODE_ENV === "production") {
+    return NextResponse.json({success: false, error: "Production quota service not configured."}, {status: 503});
+  }
   const today = new Date().toISOString().slice(0, 10);
   if (today !== dailyCounterDate) {
     dailyCounterDate = today;
@@ -30,7 +53,7 @@ export function checkRateLimit(
   }
 
   const dailyCap = getDailyCap();
-  if (dailyGlobalCount >= dailyCap) {
+  if (paid && dailyGlobalCount >= dailyCap) {
     return NextResponse.json(
       {
         success: false,
@@ -73,7 +96,7 @@ export function checkRateLimit(
 
   entry.timestamps.push(now);
   buckets.set(bucketKey, entry);
-  dailyGlobalCount++;
+  if (paid) dailyGlobalCount++;
 
   if (buckets.size > 5000) {
     for (const [k, v] of buckets.entries()) {

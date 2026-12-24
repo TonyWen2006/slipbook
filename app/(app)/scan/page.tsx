@@ -124,7 +124,7 @@ function ScanPageContent() {
   const [isDragging, setIsDragging] = useState(false);
 
   const populateExtractedList = useCallback(
-    async (list: ReceiptExtractionResult[]) => {
+    async (list: ReceiptExtractionResult[], img: CompressedImage, hash: string | null, dHash: string | null) => {
       const rules = await db.rules.toArray();
 
       if (list.length > 1) {
@@ -142,6 +142,7 @@ function ScanPageContent() {
             return {
               _key: crypto.randomUUID(),
               selected: true,
+              type: item.is_refund ? "refund" as const : "expense" as const,
               merchant_name: item.merchant_name,
               transaction_date: item.date || getTodayISO(),
               total_amount: item.total_amount,
@@ -262,10 +263,10 @@ function ScanPageContent() {
                 status: "draft",
               },
               {
-                imageBlob: compressed?.blob ?? null,
-                thumbnailBlob: compressed?.thumbnailBlob ?? null,
-                imageHash,
-                perceptualHash,
+                imageBlob: img.blob,
+                thumbnailBlob: img.thumbnailBlob,
+                imageHash: hash,
+                perceptualHash: dHash,
                 userId,
                 cloudSyncEnabled,
               }
@@ -298,10 +299,7 @@ function ScanPageContent() {
     [
       activeLedgerId,
       cloudSyncEnabled,
-      compressed,
-      imageHash,
       lang,
-      perceptualHash,
       primaryCurrency,
       rates,
       userId,
@@ -329,7 +327,7 @@ function ScanPageContent() {
             const list = JSON.parse(cached.result_json) as ReceiptExtractionResult[];
             if (Array.isArray(list) && list.length > 0) {
               setCacheHit(true);
-              await populateExtractedList(list);
+              await populateExtractedList(list, img, hash, dHash);
               return;
             }
           } catch {
@@ -342,6 +340,7 @@ function ScanPageContent() {
       if (!navigator.onLine) {
         await localCreateExpense(
           {
+            ledger_id: activeLedgerId,
             type: "expense",
             account_id: "acc-octopus",
             merchant_name:
@@ -409,7 +408,7 @@ function ScanPageContent() {
           });
         }
 
-        await populateExtractedList(list);
+        await populateExtractedList(list, img, hash, dHash);
       } catch (err) {
         logOnboardEvent("first_scan_fail");
         setBatchRows(null);
@@ -447,6 +446,7 @@ function ScanPageContent() {
       }
     },
     [
+      activeLedgerId,
       cloudSyncEnabled,
       lang,
       populateExtractedList,

@@ -14,13 +14,6 @@ export const runtime = "nodejs";
  */
 export async function POST(request: Request) {
   try {
-    const rateLimited = checkRateLimit(request, {
-      keyPrefix: "ai-chat",
-      limit: 40,
-      windowMs: 10 * 60 * 1000,
-    });
-    if (rateLimited) return rateLimited;
-
     if (!verifySameOrigin(request) || !verifyApiToken(request.headers.get("x-rt-token"))) {
       return NextResponse.json(
         { success: false, error: "Invalid or expired request token. Please refresh." },
@@ -42,12 +35,19 @@ export async function POST(request: Request) {
       typeof body?.question === "string" ? body.question.trim() : "";
     const lang = body?.lang === "en" ? "en" : "zh";
 
-    if (!question) {
+    if (!question || question.length > 2000 || JSON.stringify(body).length > 30_000) {
       return NextResponse.json(
         { success: false, error: "Question is required." },
         { status: 400 }
       );
     }
+
+    const rateLimited = await checkRateLimit(request, {
+      keyPrefix: "ai-chat",
+      limit: 40,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (rateLimited) return rateLimited;
 
     if (mode === "plan") {
       const requestBody: Record<string, unknown> = {
@@ -83,6 +83,7 @@ Return ONLY valid JSON.`,
 
       const res = await fetch(`${config.baseUrl}/chat/completions`, {
         method: "POST",
+        signal: AbortSignal.timeout(20_000),
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${config.apiKey}`,
@@ -132,6 +133,7 @@ Return ONLY valid JSON.`,
 
     const res = await fetch(`${config.baseUrl}/chat/completions`, {
       method: "POST",
+        signal: AbortSignal.timeout(20_000),
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${config.apiKey}`,

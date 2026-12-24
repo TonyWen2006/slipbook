@@ -35,11 +35,12 @@ import { cn } from "@/lib/utils";
 type InsightTab = "prices" | "subscriptions" | "warranty";
 
 export default function InsightsPage() {
-  const { t, lang } = useI18n();
-  const { primaryCurrency, rates, activeLedgerId } = useLocalApp();
+  const { lang } = useI18n();
+  const { primaryCurrency, rates, activeLedgerId, userId } = useLocalApp();
 
   const [tab, setTab] = useState<InsightTab>("prices");
   const [itemQuery, setItemQuery] = useState("");
+  const [now] = useState(() => Date.now());
 
   const allExpenses =
     useLiveQuery(
@@ -50,11 +51,11 @@ export default function InsightsPage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId &&
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId &&
               e.status !== "draft"
           )
           .toArray(),
-      [activeLedgerId]
+      [activeLedgerId, userId]
     ) ?? [];
 
   // 1. Item-level Price Tracker data
@@ -430,7 +431,7 @@ export default function InsightsPage() {
                 const expiry = new Date(exp.transaction_date);
                 expiry.setMonth(expiry.getMonth() + months);
                 const daysLeft = Math.ceil(
-                  (expiry.getTime() - Date.now()) / 86400000
+                  (expiry.getTime() - now) / 86400000
                 );
                 const active = daysLeft > 0;
 
