@@ -67,6 +67,7 @@ describe("complete PDF statement coverage",()=>{
     expect(aggregatePdfPages([page,{...page,label:"Page 2"}],2).coverage).toHaveLength(2);
     const base=ReceiptExtractionSchema.parse({merchant_name:"Octopus",date:"2026-12-24",total_amount:100,type:"transfer",statement_direction:"in"});
     expect(pdfRowsFromExtraction([base],2)[0]).toMatchObject({direction:"in",suggested_type:"transfer",direction_uncertain:false});
+    expect(pdfRowsFromExtraction([{...base,type:"expense"}],2)[0]).toMatchObject({direction:"in",suggested_type:"income",direction_uncertain:true});
     expect(()=>pdfRowsFromExtraction([{...base,uncertain_fields:["date"]}],2)).toThrow("uncertain date");
   });
 });

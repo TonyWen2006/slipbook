@@ -30,7 +30,9 @@ export function pdfRowsFromExtraction(items:ReceiptExtractionResult[],page:numbe
     const known=item.statement_direction==="in"||item.statement_direction==="out";
     const type=extractedType(item);
     const direction=known?item.statement_direction as "in"|"out":type==="income"||type==="refund"?"in":"out";
-    return {txn_time:date,merchant:item.merchant_name,amount:item.total_amount,currency:item.currency,direction,direction_uncertain:!known||item.uncertain_fields.includes("statement_direction"),suggested_type:type,source:"bank_csv",external_id:"",match_status:"unmatched",raw_note:`PDF page ${page}, row ${i+1}`};
+    const conflict=type!=="transfer"&&(direction==="in"?type==="expense":type!=="expense");
+    const suggested=conflict?suggestStatementType(direction,item.merchant_name):type;
+    return {txn_time:date,merchant:item.merchant_name,amount:item.total_amount,currency:item.currency,direction,direction_uncertain:!known||conflict||item.uncertain_fields.includes("statement_direction"),suggested_type:suggested,source:"bank_csv",external_id:"",match_status:"unmatched",raw_note:`PDF page ${page}, row ${i+1}`};
   });
 }
 

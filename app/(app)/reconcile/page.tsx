@@ -460,8 +460,8 @@ export default function ReconcilePage() {
           </h1>
           <p className="text-sm text-muted-foreground">
             {lang === "en"
-              ? "Import statements (CSV or PDF), resolve only exceptions, and close the month with a verified evidence snapshot."
-              : "三步完成月结：导入账单（支持 CSV / PDF）→ 只处理异常与缺票 → 确认关账保存当月凭证快照。"}
+              ? "Import statements, resolve only exceptions, and close the month with a verified evidence snapshot."
+              : "三步完成月结：导入账单→ 只处理异常与缺票 → 确认关账保存当月凭证快照。"}
           </p>
         </div>
 
@@ -490,8 +490,8 @@ export default function ReconcilePage() {
           {
             label:
               lang === "en"
-                ? "Export CSV/PDF from your bank, Alipay, or WeChat"
-                : "从银行 / 支付宝 / 微信导出 CSV 或 PDF 月结单",
+                ? "Export a statement from your bank, Alipay, or WeChat"
+                : "从银行 / 支付宝 / 微信导出月结单",
             done: Boolean(parsedPreview) || statementTxns.length > 0,
             action: (
               <Link
@@ -623,13 +623,13 @@ export default function ReconcilePage() {
           <CardTitle className="text-base flex items-center gap-2">
             <FileText className="h-4 w-4" />
             {lang === "en"
-              ? "Step 1 · Import Statement (CSV or PDF eStatement)"
-              : "第 1 步 · 导入本月账单（支持 CSV 与银行 PDF 电子账单）"}
+              ? "Step 1 · Import Statement"
+              : "第 1 步 · 导入本月账单"}
           </CardTitle>
           <CardDescription>
             {lang === "en"
               ? "CSV / TSV / XLSX / OFX / QFX / QIF / PDF. Choose the source account and review all rows before importing."
-              : "支持支付宝/微信 CSV（自动处理 GBK 乱码）以及香港银行 PDF 电子月结单，重复流水自动去重。"}
+              : "支持 CSV、TSV、XLSX、OFX/QFX、QIF、PDF。请选择账单所属账户和日期顺序，并核对所有流水。"}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -660,8 +660,8 @@ export default function ReconcilePage() {
               <span className="pointer-events-none">
                 {parsingPdf
                   ? lang === "en"
-                    ? "Reading PDF eStatement..."
-                    : "正在解析 PDF 账单..."
+                    ? "Reading statement..."
+                    : "正在解析账单..."
                   : lang === "en"
                     ? "Choose statement file"
                     : "选择账单文件"}
