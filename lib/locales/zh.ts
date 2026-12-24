@@ -29,8 +29,6 @@ export const zh = {
     passwordPlaceholder: "至少 6 位字符",
     signInBtn: "邮箱登录",
     signUpBtn: "注册账号",
-    googleBtn: "使用 Google 账号继续",
-    or: "或",
     switchToSignUp: "还没有账号？立即注册",
     switchToSignIn: "已有账号？返回登录",
     checkEmail: "注册成功！请前往邮箱点击验证链接，或直接登录。",

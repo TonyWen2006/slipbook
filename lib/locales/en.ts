@@ -31,8 +31,6 @@ export const en: Dictionary = {
     passwordPlaceholder: "At least 6 characters",
     signInBtn: "Sign in with Email",
     signUpBtn: "Create Account",
-    googleBtn: "Continue with Google",
-    or: "or",
     switchToSignUp: "No account yet? Sign up",
     switchToSignIn: "Already have an account? Sign in",
     checkEmail: "Account created! Check your email to verify, or sign in.",
