@@ -1,19 +1,21 @@
-# Privacy Policy — Slipbook
+# Privacy and data handling
 
-Last updated: 2026-12-24
+Last updated: 25 December 2026 (P2.6 Beta)
 
-## 1. Local-First by Default
-Slipbook stores your expenses, accounts, rules, budgets, monthly close snapshots, and receipt images locally in your browser's **IndexedDB** (`ReceiptTrackerLocalDB`). You do not need to create an account to use Slipbook.
+## Local-first
 
-## 2. When Data Leaves Your Device
-Data is sent over the network only in the following explicit cases:
-- **Receipt / PDF Scanning**: When you upload a receipt photo or PDF for automatic extraction, the compressed image is sent to Slipbook's `/api/receipts/extract` route and forwarded to the configured vision model provider (DeepSeek or Alibaba Cloud DashScope) solely to return structured JSON. Slipbook does **not** store uploaded receipt images on the application server.
-- **Natural-Language Query / Quick Entry**: Only the text query or aggregated summary numbers are sent to parse filter parameters or structure a single entry.
-- **Optional Cloud Sync**: Only if you explicitly sign in with Supabase and enable Cloud Sync are your ledger records and receipt images synced to your own Supabase project / account with Row-Level Security (RLS).
+Manual bookkeeping, receipt blobs, accounts, categories, imported statements, rules, budgets, reports and preferences are primarily stored in the browser (IndexedDB and localStorage). Login is optional. Browser storage can be cleared, and offline use requires previously loaded/cached routes; export a verified backup regularly.
 
-## 3. Offline & Pure Local Use
-You can disable cloud sync at any time in **Settings** and use manual entry, CSV statement import, reconciliation, and full ZIP backup/restore completely offline.
+## Network use
 
-## 4. Export & Deletion
-- Export your entire ledger — including all original receipt images and a SHA-256 verified `manifest.json` — at any time via **Settings → Full Backup (ZIP + Images)**.
-- Clear all local data permanently via **Settings → Advanced Options → Reset Local Data**.
+- **AI processing:** explicitly submitted images/PDF pages or text may be transmitted through Next.js API endpoints to the selected AI provider. AI summaries may transmit aggregate ledger information; review the provider's policies before using personal financial data. Receipt uploads for extraction are not designed to be permanently stored on the application server. Hosting and provider infrastructure can maintain their own operational logs.
+- **Cloud sync:** email login and enabling cloud sync are separate actions. When enabled, eligible ledger records, metadata and receipt images sync to the configured Supabase account/project. Auth and Row-Level Security are used; sync is not end-to-end encrypted. Disabling sync or deleting local data does not automatically purge existing cloud records or receipt blobs.
+- **Other requests:** exchange rate fetching, authentication, application assets and hosting/network services can generate network requests. Local-first does not mean every use is network-free.
+
+## Export and deletion
+
+A full verified ZIP includes eligible ledger data and referenced evidence; optional passphrase encryption protects the archive contents. Unencrypted ZIPs contain financial data and must be kept private. Reset and replace operations require explicit confirmation; restore pauses sync until re-enabled. Sign-out keeps local data. Cloud deletion markers and evidence storage have separate retention behaviour.
+
+## Public repository
+
+Use synthetic data when filing issues or sharing screenshots. Never include private receipts, backups, account identifiers, authentication tokens or model provider secrets. The public source repository does not grant access to the private data of a deployment.
