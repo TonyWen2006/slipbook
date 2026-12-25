@@ -32,6 +32,8 @@ import { db } from "@/lib/db/dexie";
 import { fetchAiEndpoint } from "@/lib/api-client";
 import { seedSampleExpenses } from "@/lib/sample-data";
 import { convertAmount } from "@/lib/exchange-rates";
+import { incomeCategoryLabel } from "@/lib/income";
+import { reportingAmount, netReportingAmount, summarizeCashFlow } from "@/lib/ledger-money";
 import { computeBudgetForecast } from "@/lib/budget-forecast";
 import { computeMonthlyCloseSummary } from "@/lib/monthly-close";
 import { TermTip } from "@/components/onboarding/TermTip";
@@ -40,17 +42,15 @@ import {
   shouldShowBackupReminder,
   shouldShowProgressCard,
 } from "@/lib/onboarding";
-import { detectSubscriptions } from "@/lib/subscriptions";
-import {
-  downloadIcsReminders,
-  type CalendarReminderEvent,
-} from "@/lib/ics-export";
+import { localDateISO, spendingTrend } from "@/lib/spending-trends";
+import { detectSubscriptions, upcomingSubscriptions } from "@/lib/subscriptions";
+import { downloadIcsReminders } from "@/lib/ics-export";
+import { buildUpcomingReminders } from "@/lib/reminders";
 import { downloadMonthlyShareCard } from "@/lib/share-card";
 import {
   CATEGORY_BADGE_STYLES,
   CATEGORY_COLORS,
   formatMoney,
-  getNetSpendingContribution,
   type Expense,
   type ExpenseCategory,
 } from "@/lib/types/expense";
@@ -60,6 +60,8 @@ import { cn } from "@/lib/utils";
 
 type Period = "month" | "30d" | "all";
 
+const EMPTY_QUERY_ROWS: never[] = [];
+
 export default function DashboardPage() {
   const { t, lang } = useI18n();
   const {
@@ -68,6 +70,7 @@ export default function DashboardPage() {
     isOnline,
     isOfflineFx,
     activeLedgerId,
+    userId,
     onboarding,
   } = useLocalApp();
 
@@ -85,20 +88,20 @@ export default function DashboardPage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId &&
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId &&
               e.status !== "draft"
           )
           .toArray(),
-      [activeLedgerId]
-    ) ?? [];
+      [activeLedgerId, userId]
+    ) ?? EMPTY_QUERY_ROWS;
 
-  const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? [];
-  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
-  const statementTxns = useLiveQuery(() => db.statement_txns.toArray(), []) ?? [];
-  const monthlyClosures = useLiveQuery(() => db.monthly_closures.toArray(), []) ?? [];
+  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income").toArray(),[]) ?? EMPTY_QUERY_ROWS;
+  const budgets = useLiveQuery(() => db.budgets.toArray(), []) ?? EMPTY_QUERY_ROWS;
+  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? EMPTY_QUERY_ROWS;
+  const statementTxns = useLiveQuery(() => db.statement_txns.filter((t) => t.ledger_id === activeLedgerId).toArray(), [activeLedgerId]) ?? EMPTY_QUERY_ROWS;
+  const monthlyClosures = useLiveQuery(() => db.monthly_closures.toArray(), []) ?? EMPTY_QUERY_ROWS;
   const reports =
-    useLiveQuery(() => db.reports.orderBy("created_at").reverse().toArray(), []) ??
-    [];
+    useLiveQuery(() => db.reports.orderBy("created_at").reverse().toArray(), []) ?? EMPTY_QUERY_ROWS;
 
   const currentMonthKey = useMemo(() => {
     const now = new Date();
@@ -117,24 +120,14 @@ export default function DashboardPage() {
         expenses: allExpenses,
         statementTxns,
         primaryCurrency,
+        rates,
       }),
-    [currentMonthKey, allExpenses, statementTxns, primaryCurrency]
+    [currentMonthKey, allExpenses, statementTxns, primaryCurrency, rates]
   );
 
   const toPrimary = React.useCallback(
     (e: Expense, signed = true) => {
-      const base =
-        e.currency === primaryCurrency
-          ? e.total_amount
-          : e.base_amount !== undefined && e.base_amount > 0
-            ? e.base_amount
-            : convertAmount(e.total_amount, e.currency, primaryCurrency, rates);
-      if (!signed) return Math.abs(base);
-      const contrib = getNetSpendingContribution({
-        type: e.type,
-        total_amount: base,
-      });
-      return contrib;
+      return signed ? netReportingAmount(e, primaryCurrency, rates) : Math.abs(reportingAmount(e, primaryCurrency, rates));
     },
     [primaryCurrency, rates]
   );
@@ -142,29 +135,13 @@ export default function DashboardPage() {
   const startDate = useMemo(() => getStartDateForPeriod(period), [period]);
 
   const expenses = useMemo(() => {
-    if (!startDate) return allExpenses;
-    return allExpenses.filter((e) => e.transaction_date >= startDate);
+    const today = localDateISO(new Date());
+    return allExpenses.filter(e=>e.transaction_date<=today && (!startDate || e.transaction_date>=startDate));
   }, [allExpenses, startDate]);
 
-  // Net spending (expense - refund; excludes transfers & income)
-  const netSpending = useMemo(
-    () =>
-      Number(
-        expenses.reduce((sum, e) => sum + toPrimary(e, true), 0).toFixed(2)
-      ),
-    [expenses, toPrimary]
-  );
-
-  const totalIncome = useMemo(
-    () =>
-      Number(
-        expenses
-          .filter((e) => e.type === "income")
-          .reduce((sum, e) => sum + toPrimary(e, false), 0)
-          .toFixed(2)
-      ),
-    [expenses, toPrimary]
-  );
+  const cashFlow=useMemo(()=>summarizeCashFlow(expenses,primaryCurrency,rates),[expenses,primaryCurrency,rates]);
+  const netSpending=cashFlow.spending;
+  const totalIncome=cashFlow.income;
 
   const spendTxCount = useMemo(
     () => expenses.filter((e) => (e.type ?? "expense") === "expense").length,
@@ -173,14 +150,16 @@ export default function DashboardPage() {
   const avgAmount = spendTxCount > 0 ? Math.max(0, netSpending) / spendTxCount : 0;
 
   // This month & previous month for Budget Forecast + Rollover
-  const now = new Date();
+  const [now] = useState(() => new Date());
+  const todayISO = localDateISO(now);
+  const monthEnd = localDateISO(new Date(now.getFullYear(), now.getMonth()+1, 0));
   const thisMonthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
   const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
   const prevMonthStart = `${prevMonthDate.getFullYear()}-${String(prevMonthDate.getMonth() + 1).padStart(2, "0")}-01`;
 
   const thisMonthExpenses = useMemo(
-    () => allExpenses.filter((e) => e.transaction_date >= thisMonthStart),
-    [allExpenses, thisMonthStart]
+    () => allExpenses.filter((e) => e.transaction_date >= thisMonthStart && e.transaction_date <= todayISO),
+    [allExpenses, thisMonthStart, todayISO]
   );
   const prevMonthSpent = useMemo(
     () =>
@@ -203,6 +182,13 @@ export default function DashboardPage() {
     [thisMonthExpenses, toPrimary]
   );
 
+  const hasPreviousMonthData = allExpenses.some(e => e.transaction_date >= prevMonthStart &&
+    e.transaction_date < thisMonthStart && ["expense", "refund"].includes(e.type ?? "expense"));
+  const subscriptions = useMemo(() => detectSubscriptions(allExpenses, todayISO), [allExpenses, todayISO]);
+  const expectedCharges = useMemo(() => upcomingSubscriptions(subscriptions, todayISO, monthEnd)
+    .reduce((sum, sub) => sum + convertAmount(sub.average_amount, sub.currency, primaryCurrency, rates), 0),
+    [subscriptions, todayISO, monthEnd, primaryCurrency, rates]);
+  const trend = useMemo(() => spendingTrend(allExpenses, primaryCurrency, rates, now), [allExpenses, primaryCurrency, rates, now]);
   const totalBudgetRecord = budgets.find((b) => b.category === "total");
   const totalForecast = useMemo(() => {
     if (!totalBudgetRecord) return null;
@@ -215,10 +201,12 @@ export default function DashboardPage() {
     return computeBudgetForecast({
       monthlyLimit: limit,
       spentThisMonth: thisMonthNetSpend,
-      previousMonthSpent: Math.max(0, prevMonthSpent),
+      previousMonthSpent: hasPreviousMonthData ? Math.max(0, prevMonthSpent) : undefined,
+      upcomingCharges: expectedCharges,
+      now,
       rolloverEnabled: Boolean(totalBudgetRecord.rollover),
     });
-  }, [totalBudgetRecord, primaryCurrency, rates, thisMonthNetSpend, prevMonthSpent]);
+  }, [totalBudgetRecord, primaryCurrency, rates, thisMonthNetSpend, prevMonthSpent, hasPreviousMonthData, expectedCharges, now]);
 
   const thisMonthByCategory = useMemo(() => {
     const map = new Map<ExpenseCategory, number>();
@@ -273,49 +261,9 @@ export default function DashboardPage() {
   );
 
   // In-app reminders + .ics export events
-  const upcomingReminders = useMemo<CalendarReminderEvent[]>(() => {
-    const list: CalendarReminderEvent[] = [];
-    const today = new Date();
-    const ym = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
-
-    for (const acc of accounts) {
-      if (acc.type === "credit" && acc.due_day && !acc.archived) {
-        const dueISO = `${ym}-${String(acc.due_day).padStart(2, "0")}`;
-        list.push({
-          uid: `due-${acc.id}-${ym}`,
-          title: `${acc.name} ${lang === "en" ? "Payment Due" : "信用卡还款日"}`,
-          description: `${acc.name} due day`,
-          dateISO: dueISO,
-        });
-      }
-    }
-
-    const subs = detectSubscriptions(allExpenses);
-    for (const s of subs.slice(0, 5)) {
-      list.push({
-        uid: `sub-${s.merchant_name}-${s.next_expected_date}`,
-        title: `${s.merchant_name} ${lang === "en" ? "Renewal" : "订阅扣款"} (${formatMoney(s.average_amount, s.currency)})`,
-        description: `Expected ${s.cadence} charge`,
-        dateISO: s.next_expected_date,
-      });
-    }
-
-    for (const e of allExpenses.filter((x) => x.is_warranty)) {
-      const expDate = new Date(e.transaction_date);
-      expDate.setMonth(expDate.getMonth() + (e.warranty_months || 12));
-      const daysLeft = Math.ceil((expDate.getTime() - Date.now()) / 86400000);
-      if (daysLeft > 0 && daysLeft <= 45) {
-        list.push({
-          uid: `warranty-${e.id}`,
-          title: `${e.merchant_name} ${lang === "en" ? "Warranty Expires" : "保修即将到期"}`,
-          description: `Purchased ${e.transaction_date}`,
-          dateISO: expDate.toISOString().slice(0, 10),
-        });
-      }
-    }
-
-    return list.sort((a, b) => a.dateISO.localeCompare(b.dateISO)).slice(0, 6);
-  }, [accounts, allExpenses, lang]);
+  const upcomingReminders = useMemo(() => buildUpcomingReminders({
+    accounts, expenses: allExpenses, ledgerId: activeLedgerId, today: todayISO, lang,
+  }), [accounts, allExpenses, activeLedgerId, todayISO, lang]);
 
   const latestDigest = useMemo(
     () => reports.find((r) => r.period_type === digestType) ?? null,
@@ -323,6 +271,7 @@ export default function DashboardPage() {
   );
 
   const handleGenerateDigest = async () => {
+    if (activeLedgerId === "sandbox") return;
     if (!isOnline || allExpenses.length === 0) return;
     setGeneratingDigest(true);
     setDigestError(null);
@@ -404,7 +353,7 @@ export default function DashboardPage() {
   ];
 
   // Clean empty state for first-time users: hide $0 budget forecast, reminders, and summary cards
-  if (allExpenses.length === 0) {
+  if (allExpenses.length === 0 && budgets.length === 0) {
     return (
       <div className="mx-auto max-w-xl py-8 space-y-6">
         <Card className="py-10">
@@ -430,6 +379,10 @@ export default function DashboardPage() {
                 onClick={() => void seedSampleExpenses()}
               >
                 {lang === "en" ? "Load Sample Data" : "加载示例账单体验"}
+              </Button>
+              <Button asChild variant="outline"><Link href="/scan?type=income">{lang==="en"?"Record income":"记收入"}</Link></Button>
+              <Button variant="outline" asChild className="rounded-xl text-xs">
+                <Link href="/settings#budgets">{lang === "en" ? "Set budget" : "设置预算"}</Link>
               </Button>
               <Button variant="ghost" asChild className="rounded-xl text-xs">
                 <Link href="/reconcile">
@@ -577,8 +530,8 @@ export default function DashboardPage() {
             </div>
             <p className="text-sm font-medium leading-snug">
               {lang === "en"
-                ? `${monthlyClose.monthLabelEn}: ${monthlyClose.totalCount} ${monthlyClose.hasStatements ? "statement txns" : "expenses"}, ${monthlyClose.matchedCount} matched; ${monthlyClose.pendingCount} pending (${monthlyClose.missingReceiptCount} without receipts, ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}).`
-                : `${monthlyClose.monthLabelZh}：${monthlyClose.hasStatements ? "账单" : "记录"}共 ${monthlyClose.totalCount} 笔，已对上 ${monthlyClose.matchedCount} 笔；还有 ${monthlyClose.pendingCount} 笔待处理，其中 ${monthlyClose.missingReceiptCount} 笔缺少凭证，涉及 ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}。`}
+                ? `${monthlyClose.monthLabelEn}: ${monthlyClose.totalCount} ${monthlyClose.hasStatements ? "statement txns" : "expenses"}, ${monthlyClose.matchedCount} ${monthlyClose.hasStatements ? "confirmed matches" : "with proof"}; ${monthlyClose.pendingCount} pending (${monthlyClose.missingReceiptCount} without receipts, ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}).`
+                : `${monthlyClose.monthLabelZh}：${monthlyClose.hasStatements ? "账单" : "记录"}共 ${monthlyClose.totalCount} 笔，${monthlyClose.hasStatements ? "已确认关联" : "已有凭证"} ${monthlyClose.matchedCount} 笔；还有 ${monthlyClose.pendingCount} 笔待处理，其中 ${monthlyClose.missingReceiptCount} 笔缺少凭证，涉及 ${formatMoney(monthlyClose.missingReceiptAmount, primaryCurrency)}。`}
             </p>
           </div>
           <Button
@@ -599,15 +552,25 @@ export default function DashboardPage() {
         </CardContent>
       </Card>
 
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <Card className="shadow-none py-3 gap-1"><CardContent><p className="text-xs text-muted-foreground">{lang==="en"?"Income":"收入"}</p><p className="font-mono text-xl font-semibold text-emerald-600">{formatMoney(totalIncome,primaryCurrency)}</p></CardContent></Card>
+        <Card className="shadow-none py-3 gap-1"><CardContent><p className="text-xs text-muted-foreground">{lang==="en"?"Net spending":"净支出"}</p><p className="font-mono text-xl font-semibold">{formatMoney(netSpending,primaryCurrency)}</p></CardContent></Card>
+        <Card className="shadow-none py-3 gap-1"><CardContent><p className="text-xs text-muted-foreground">{lang==="en"?"Net cash flow":"收支结余"}</p><p className={cn("font-mono text-xl font-semibold",totalIncome-netSpending>=0?"text-emerald-600":"text-destructive")}>{formatMoney(cashFlow.balance,primaryCurrency)}</p></CardContent></Card>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button asChild variant="outline"><Link href="/scan">{lang==="en"?"Record expense":"记支出"}</Link></Button>
+        <Button asChild><Link href="/scan?type=income">{lang==="en"?"Record income":"记收入"}</Link></Button>
+      </div>
+
       {/* Predictive Budget Forecast + Safe Daily Spend */}
-      {totalForecast && (
+      {budgets.length > 0 ? (
         <Card className="border-border shadow-none py-4 gap-2">
           <CardHeader className="flex flex-row items-center justify-between pb-0">
             <CardTitle className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
               {lang === "en" ? "Budget Forecast & Safe Daily Spend" : "预算预测 · 今天还能花多少"}
             </CardTitle>
             <Link
-              href="/settings"
+              href="/settings#budgets"
               className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
             >
               <SlidersHorizontal className="h-3 w-3" />
@@ -615,10 +578,10 @@ export default function DashboardPage() {
             </Link>
           </CardHeader>
           <CardContent className="space-y-3">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
+            {totalForecast && <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div>
                 <p className="text-xs text-muted-foreground">
-                  {lang === "en" ? "Safe to spend today" : "今天建议额度"}
+                  {lang === "en" ? "Daily remaining allowance" : "今天建议额度"}
                 </p>
                 <p className="font-mono text-2xl font-bold text-emerald-600">
                   {formatMoney(totalForecast.safeDailySpendToday, primaryCurrency)}
@@ -654,7 +617,20 @@ export default function DashboardPage() {
                   </p>
                 )}
               </div>
-            </div>
+            </div>}
+            {totalForecast && (
+              <div className="grid grid-cols-2 gap-2 rounded-lg bg-secondary/50 p-3 text-xs">
+                <div>
+                  <p className="text-muted-foreground">{lang === "en" ? "Expected charges left this month" : "本月预计待扣固定支出"}</p>
+                  <p className="font-mono font-semibold">{formatMoney(totalForecast.upcomingReserved, primaryCurrency)}</p>
+                </div>
+                <div>
+                  <p className="text-muted-foreground">{lang === "en" ? "After reserving expected charges" : "预留扣款后剩余预算"}</p>
+                  <p className={cn("font-mono font-semibold", totalForecast.flexibleRemaining < 0 && "text-destructive")}>{formatMoney(totalForecast.flexibleRemaining, primaryCurrency)}</p>
+                </div>
+                <p className="col-span-2 text-muted-foreground">{lang === "en" ? "Estimates from recorded spending; not a bank balance." : "根据已有账目估算，并非银行账户余额。"}</p>
+              </div>
+            )}
 
             {budgets.map((b) => {
               const spent =
@@ -663,14 +639,14 @@ export default function DashboardPage() {
                   : Math.max(0, thisMonthByCategory.get(b.category) ?? 0);
               const limit =
                 b.category === "total"
-                  ? totalForecast.effectiveBudget
+                  ? (totalForecast?.effectiveBudget ?? b.monthly_limit)
                   : convertAmount(
                       b.monthly_limit,
                       b.currency,
                       primaryCurrency,
                       rates
                     );
-              const pct = limit > 0 ? Math.min(100, (spent / limit) * 100) : 0;
+              const pct = limit > 0 ? (spent / limit) * 100 : 0;
               const over = spent > limit;
               const warn = !over && pct >= 80;
               return (
@@ -705,12 +681,47 @@ export default function DashboardPage() {
                             ? "bg-amber-500"
                             : "bg-emerald-500"
                       )}
-                      style={{ width: `${pct}%` }}
+                      style={{ width: `${Math.min(100,pct)}%` }}
                     />
                   </div>
                 </div>
               );
             })}
+          </CardContent>
+        </Card>
+      ) : (
+        <Card className="shadow-none">
+          <CardContent className="flex items-center justify-between gap-3 py-3">
+            <div><p className="text-sm font-medium">{lang === "en" ? "Set a monthly budget" : "设置月度预算"}</p><p className="text-xs text-muted-foreground">{lang === "en" ? "Track category limits and daily allowance." : "跟踪分类限额与每日剩余额度。"}</p></div>
+            <Button variant="outline" size="sm" asChild><Link href="/settings#budgets">{lang === "en" ? "Set budget" : "设置预算"}</Link></Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {allExpenses.length > 0 && (
+        <Card className="shadow-none">
+          <CardHeader className="pb-1">
+            <CardTitle className="text-sm">{lang === "en" ? "Six-month spending trend" : "近六个月净支出趋势"}</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {trend.change !== null && (
+              <p className="text-xs text-muted-foreground">
+                {lang === "en" ? `Days 1–${trend.cutoff} vs last month: ` : `与上月同为 1–${trend.cutoff} 日相比：`}
+                <span className={cn("font-semibold",trend.change > 0 ? "text-amber-600" : "text-emerald-600")}>{trend.change > 0 ? "+" : ""}{trend.change}%</span>
+              </p>
+            )}
+            <div className="h-44 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={trend.months} margin={{left:0,right:8}}>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                  <XAxis dataKey="month" tickFormatter={v => String(v).slice(5)} fontSize={11} />
+                  <YAxis width={50} fontSize={10} />
+                  <Tooltip labelFormatter={v => String(v)} formatter={v => formatMoney(Number(v),primaryCurrency)} />
+                  <Bar dataKey="net" name={lang === "en" ? "Net spending" : "净支出"} radius={[4,4,0,0]} fill="#6366f1" />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+            <p className="text-xs text-muted-foreground">{lang === "en" ? "Current month is partial; refunds deducted, future entries excluded." : "本月为截至今日的部分月份；已扣减退款，排除未来账目。"}</p>
           </CardContent>
         </Card>
       )}
@@ -737,6 +748,7 @@ export default function DashboardPage() {
             {upcomingReminders.map((r) => (
               <span
                 key={r.uid}
+                title={r.description}
                 className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/40 px-2.5 py-1 text-xs"
               >
                 <span className="font-mono text-muted-foreground">
@@ -790,7 +802,7 @@ export default function DashboardPage() {
               size="sm"
               variant="outline"
               onClick={() => void handleGenerateDigest()}
-              disabled={generatingDigest || !isOnline}
+              disabled={generatingDigest || !isOnline || activeLedgerId === "sandbox"}
               className="h-7 gap-1 rounded-full text-xs"
             >
               {generatingDigest && <Loader2 className="h-3 w-3 animate-spin" />}
@@ -843,26 +855,7 @@ export default function DashboardPage() {
         </Card>
       ) : (
         <>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <Card className="border-border shadow-none py-4 gap-1 border-t-2 border-t-orange-500">
-              <CardHeader className="pb-1">
-                <CardTitle className="text-xs font-medium text-muted-foreground">
-                  {t.dashboard.totalSpend}
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <p className="text-2xl font-bold font-mono tracking-tight">
-                  {formatMoney(Math.max(0, netSpending), primaryCurrency)}
-                </p>
-                {totalIncome > 0 && (
-                  <p className="text-xs text-emerald-600 font-mono mt-0.5">
-                    +{formatMoney(totalIncome, primaryCurrency)}{" "}
-                    {lang === "en" ? "income" : "收入"}
-                  </p>
-                )}
-              </CardContent>
-            </Card>
-
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <Card className="border-border shadow-none py-4 gap-1 border-t-2 border-t-indigo-500">
               <CardHeader className="pb-1">
                 <CardTitle className="text-xs font-medium text-muted-foreground">
@@ -1046,7 +1039,7 @@ export default function DashboardPage() {
                           CATEGORY_BADGE_STYLES[e.category]
                         )}
                       >
-                        {t.categories[e.category]}
+                        {e.type==="income" ? incomeCategoryLabel(e.category_id,incomeCategories,lang) : t.categories[e.category]}
                       </Badge>
                     </div>
                     <p className="text-xs font-mono text-muted-foreground mt-0.5">

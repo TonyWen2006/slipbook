@@ -3,6 +3,8 @@
 import JSZip from "jszip";
 import { getLocalImageBlob } from "@/lib/db/dexie";
 import { getReceiptSignedUrl } from "@/lib/supabase/expenses";
+import { incomeCategoryLabel } from "@/lib/income";
+import { warrantyExpiry } from "@/lib/reminders";
 import type { Expense } from "@/lib/types/expense";
 
 function escapeCsvCell(value: unknown): string {
@@ -28,17 +30,22 @@ export function buildExpensesCsv(expenses: Expense[]): string {
     "Items",
     "Notes",
     "Warranty",
+    "Transaction type",
+    "Category ID",
+    "Account",
+    "To account",
   ];
   const rows = expenses.map((e) => [
     e.transaction_date,
     e.merchant_name,
     e.total_amount.toFixed(2),
     e.currency,
-    e.category,
+    e.type==="income"?incomeCategoryLabel(e.category_id,[],"en"):e.category,
     e.tags.join("; "),
     e.items.map((i) => `${i.name} x${i.quantity} (${i.total_price})`).join(" | "),
     e.notes,
-    e.is_warranty ? `${e.warranty_months || 12}m` : "",
+    e.is_warranty ? (warrantyExpiry(e) ? `${e.warranty_months}m` : "Unknown") : "",
+    e.type??"expense",e.category_id??"",e.account_id??"",e.to_account_id??"",
   ]);
 
   const lines = [

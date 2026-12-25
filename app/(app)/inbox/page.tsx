@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
+import { LocalReceiptImage } from "@/components/expenses/LocalReceiptImage";
 import {
   CheckCircle2,
   Inbox,
@@ -13,7 +14,8 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
+import { ExpenseForm, type ExpenseFormValues } from "@/components/expenses/ExpenseForm";
+import { incomeCategoryLabel } from "@/lib/income";
 import {
   Card,
   CardContent,
@@ -36,7 +38,7 @@ import { useLocalApp } from "@/lib/local-mode";
 
 export default function InboxPage() {
   const { lang } = useI18n();
-  const { activeLedgerId, cloudSyncEnabled, isOnline, triggerSync } =
+  const { activeLedgerId, userId, cloudSyncEnabled, isOnline, triggerSync } =
     useLocalApp();
 
   const drafts =
@@ -48,26 +50,24 @@ export default function InboxPage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId &&
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId &&
               e.status === "draft"
           )
           .toArray(),
-      [activeLedgerId]
+      [activeLedgerId, userId]
     ) ?? [];
 
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [editMerchant, setEditMerchant] = useState("");
-  const [editAmount, setEditAmount] = useState("");
-  const [editDate, setEditDate] = useState("");
+  const incomeCategories=useLiveQuery(()=>db.categories.filter(c=>c.kind==="income").toArray(),[])??[];
+  const [saveError,setSaveError]=useState("");
+  const [saving,setSaving]=useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
   const startEdit = async (exp: Expense) => {
     if (previewUrl?.startsWith("blob:")) URL.revokeObjectURL(previewUrl);
     setPreviewUrl(null);
     setEditingId(exp.id);
-    setEditMerchant(exp.merchant_name);
-    setEditAmount(String(exp.total_amount));
-    setEditDate(exp.transaction_date);
+    setSaveError("");
 
     if (exp.local_image_id) {
       const blob = await getLocalImageBlob(exp.local_image_id, false);
@@ -81,26 +81,19 @@ export default function InboxPage() {
     if (editingId === exp.id) setEditingId(null);
   };
 
-  const handleSaveEditAndConfirm = async (exp: Expense) => {
-    const amt = Number(editAmount);
-    if (!editMerchant.trim() || !Number.isFinite(amt) || amt <= 0) return;
-    await localUpdateExpense(
-      exp.id,
-      {
-        merchant_name: editMerchant.trim(),
-        total_amount: Number(amt.toFixed(2)),
-        transaction_date: editDate || exp.transaction_date,
-        status: "confirmed",
-      },
-      cloudSyncEnabled
-    );
-    if (cloudSyncEnabled && isOnline) void triggerSync();
-    setEditingId(null);
+  const handleSaveEditAndConfirm = async (exp:Expense, values:ExpenseFormValues) => {
+    setSaving(true);setSaveError("");
+    try {
+      await localUpdateExpense(exp.id,{...values,status:"confirmed"},cloudSyncEnabled);
+      if(cloudSyncEnabled && isOnline) void triggerSync();
+      setEditingId(null);
+    } catch {setSaveError(lang==="en"?"Could not save. Check transaction details.":"保存失败，请检查交易信息。");}
+    finally {setSaving(false);}
   };
 
   const handleConfirmAll = async () => {
     for (const d of drafts) {
-      if (d.total_amount > 0 && d.merchant_name.trim()) {
+      if ((d.type??"expense")==="expense" && !d.tags.includes("type-uncertain") && d.total_amount > 0 && d.merchant_name.trim()) {
         await localUpdateExpense(
           d.id,
           { status: "confirmed" },
@@ -131,7 +124,7 @@ export default function InboxPage() {
           </p>
         </div>
 
-        {drafts.length > 1 && (
+        {drafts.length > 1 && drafts.every(d=>(d.type??"expense")==="expense" && !d.tags.includes("type-uncertain")) && (
           <Button
             size="sm"
             onClick={() => void handleConfirmAll()}
@@ -227,6 +220,7 @@ export default function InboxPage() {
                 </CardHeader>
 
                 <CardContent className="space-y-3">
+                  <p className="text-xs text-muted-foreground">{item.type==="income"?incomeCategoryLabel(item.category_id,incomeCategories,lang):item.type==="refund"?(lang==="en"?"Refund":"退款"):item.type==="transfer"?(lang==="en"?"Transfer":"转账"):(lang==="en"?"Expense":"支出")}</p>
                   {item.notes && (
                     <div className="flex items-start gap-2 rounded-lg bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600" />
@@ -237,56 +231,20 @@ export default function InboxPage() {
                   {isEditing ? (
                     <div className="space-y-3 rounded-xl border border-border bg-secondary/30 p-3">
                       {previewUrl && (
-                        <img
+                        <LocalReceiptImage
                           src={previewUrl}
                           alt="Receipt"
                           className="max-h-52 w-full rounded-lg border border-border object-contain bg-background"
                         />
                       )}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <Input
-                          value={editMerchant}
-                          onChange={(e) => setEditMerchant(e.target.value)}
-                          placeholder={lang === "en" ? "Merchant" : "商家名称"}
-                          className="h-8 text-xs"
-                        />
-                        <Input
-                          type="number"
-                          step="0.01"
-                          value={editAmount}
-                          onChange={(e) => setEditAmount(e.target.value)}
-                          placeholder={lang === "en" ? "Amount" : "金额"}
-                          className="h-8 text-xs font-mono"
-                        />
-                        <Input
-                          type="date"
-                          value={editDate}
-                          onChange={(e) => setEditDate(e.target.value)}
-                          className="h-8 text-xs font-mono"
-                        />
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        <Button
-                          size="sm"
-                          onClick={() => void handleSaveEditAndConfirm(item)}
-                          className="h-8 gap-1 text-xs"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          {lang === "en" ? "Save & Confirm" : "保存并正式入账"}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => setEditingId(null)}
-                          className="h-8 text-xs"
-                        >
-                          {lang === "en" ? "Cancel" : "取消"}
-                        </Button>
-                      </div>
+                      {saveError && <p role="alert" className="text-xs text-destructive">{saveError}</p>}
+                      <ExpenseForm key={item.id} initialValues={item} submitLabel={lang==="en"?"Confirm & log":"确认入账"}
+                        isSubmitting={saving} onSubmit={values=>handleSaveEditAndConfirm(item,values)}
+                        extraActions={<Button type="button" variant="ghost" onClick={()=>setEditingId(null)}>{lang==="en"?"Cancel":"取消"}</Button>} />
                     </div>
                   ) : (
                     <div className="flex flex-wrap items-center gap-2">
-                      {item.total_amount > 0 && item.merchant_name.trim() && (
+                      {(item.type??"expense")==="expense" && !item.tags.includes("type-uncertain") && item.total_amount > 0 && item.merchant_name.trim() && (
                         <Button
                           size="sm"
                           onClick={() => void handleConfirmOne(item)}

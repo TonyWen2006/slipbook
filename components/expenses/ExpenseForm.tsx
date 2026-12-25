@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   Plus,
@@ -36,6 +36,7 @@ import {
   type ExpenseItem,
   type TransactionType,
 } from "@/lib/types/expense";
+import { INCOME_CATEGORIES, isIncomeCategoryId, incomeCategoryLabel, safeIncomeCategoryId } from "@/lib/income";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -49,6 +50,7 @@ export interface ExpenseFormValues {
   total_amount: number;
   currency: Currency;
   category: ExpenseCategory;
+  category_id?: string;
   subcategory_id?: string | null;
   items: ExpenseItem[];
   notes: string;
@@ -78,7 +80,7 @@ export function ExpenseForm({
   extraActions,
 }: ExpenseFormProps) {
   const { t, lang } = useI18n();
-  const [showAdvanced, setShowAdvanced] = useState(!compactDefault);
+  const [showAdvanced, setShowAdvanced] = useState(!compactDefault || initialValues?.type === "income" || initialValues?.type === "transfer");
 
   const accounts =
     useLiveQuery(
@@ -91,10 +93,10 @@ export function ExpenseForm({
     initialValues?.type ?? "expense"
   );
   const [accountId, setAccountId] = useState<string>(
-    initialValues?.account_id ?? "acc-octopus"
+    initialValues?.account_id ?? (initialValues?.type==="transfer"?"":"acc-octopus")
   );
   const [toAccountId, setToAccountId] = useState<string>(
-    initialValues?.to_account_id ?? "acc-bank"
+    initialValues?.to_account_id ?? ""
   );
   const [merchantName, setMerchantName] = useState(
     initialValues?.merchant_name ?? ""
@@ -113,6 +115,9 @@ export function ExpenseForm({
   const [category, setCategory] = useState<ExpenseCategory>(
     initialValues?.category ?? "other"
   );
+  const [incomeId, setIncomeId] = useState(safeIncomeCategoryId(initialValues?.category_id));
+  const selectedIncomeId = safeIncomeCategoryId(incomeId);
+  const incomeCategories = [...categories.filter(c=>c.kind==="income" && isIncomeCategoryId(c.id) && (!c.archived || c.id===selectedIncomeId)), ...INCOME_CATEGORIES.filter(c=>!categories.some(x=>x.id===c.id && x.kind==="income"))];
   const [subcategoryId, setSubcategoryId] = useState<string>(
     initialValues?.subcategory_id ?? "none"
   );
@@ -127,7 +132,7 @@ export function ExpenseForm({
     Boolean(initialValues?.is_warranty)
   );
   const [warrantyMonths, setWarrantyMonths] = useState(
-    initialValues?.warranty_months || 12
+    initialValues?.warranty_months ?? 0
   );
   const [isRecurring, setIsRecurring] = useState(
     Boolean(initialValues?.is_recurring)
@@ -135,11 +140,7 @@ export function ExpenseForm({
   const [learnRulePrompt, setLearnRulePrompt] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const subCategories = useMemo(
-    () =>
-      categories.filter((c) => c.parent_id === `cat-${category}`),
-    [categories, category]
-  );
+  const subCategories = categories.filter((c) => c.parent_id === `cat-${category}`);
 
   const isUncertain = (field: string) => uncertainFields.includes(field);
   const highlightClass = (field: string) =>
@@ -218,6 +219,10 @@ export function ExpenseForm({
       return;
     }
 
+    if (txType === "transfer" && (!accountId || !toAccountId || accountId === toAccountId)) {
+      setError(lang === "en" ? "Select two different accounts." : "请选择两个不同的转账账户。");
+      return;
+    }
     const cleanedItems = items
       .filter((item) => item.name.trim().length > 0)
       .map((item) => {
@@ -249,13 +254,14 @@ export function ExpenseForm({
       transaction_date: transactionDate || getTodayISO(),
       total_amount: Number(parsedAmount.toFixed(2)),
       currency,
-      category,
-      subcategory_id: subcategoryId !== "none" ? subcategoryId : null,
-      items: cleanedItems,
+      category: txType === "income" ? "other" : category,
+      category_id: txType === "income" ? selectedIncomeId : `cat-${category}`,
+      subcategory_id: txType === "income" ? null : subcategoryId !== "none" ? subcategoryId : null,
+      items: txType === "expense" || txType === "refund" ? cleanedItems : [],
       notes: notes.trim(),
       tags: Array.from(new Set(parsedTags)),
-      is_warranty: isWarranty,
-      warranty_months: isWarranty ? warrantyMonths : 0,
+      is_warranty: txType === "expense" && isWarranty,
+      warranty_months: txType === "expense" && isWarranty ? warrantyMonths : 0,
       is_recurring: isRecurring,
     });
   };
@@ -306,10 +312,29 @@ export function ExpenseForm({
         </div>
       )}
 
+          {/* Transaction Type Switcher */}
+          <div className="grid grid-cols-4 gap-1 rounded-lg border border-border bg-secondary/40 p-1">
+            {typeOptions.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => { setTxType(opt.id); if (opt.id !== "expense") setShowAdvanced(true); if(opt.id==="transfer" && txType!=="transfer") {setAccountId("");setToAccountId("");} }}
+                className={cn(
+                  "rounded-md py-1.5 text-xs font-medium transition-colors",
+                  txType === opt.id
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
       {/* Core 3 fields: Merchant, Amount (+Currency), Category */}
       <div className="space-y-1.5">
         <div className="flex items-center justify-between">
-          <Label htmlFor="merchant_name">{t.form.merchant}</Label>
+          <Label htmlFor="merchant_name">{txType === "income" ? (lang === "en" ? "Income source" : "收入来源") : t.form.merchant}</Label>
           {isUncertain("merchant_name") && (
             <Badge variant="warning">{t.form.uncertainBadge}</Badge>
           )}
@@ -318,7 +343,7 @@ export function ExpenseForm({
           id="merchant_name"
           value={merchantName}
           onChange={(e) => setMerchantName(e.target.value)}
-          placeholder={t.form.merchantPlaceholder}
+          placeholder={txType === "income" ? (lang === "en" ? "e.g. Employer" : "例如：兼职工资") : t.form.merchantPlaceholder}
           className={cn(highlightClass("merchant_name"))}
           disabled={isSubmitting}
         />
@@ -367,7 +392,19 @@ export function ExpenseForm({
         </div>
       </div>
 
-      <div className="space-y-1.5">
+      {txType === "income" ? (
+        <div key="income-category" className="space-y-1.5">
+          <Label>{lang === "en" ? "Income category" : "收入分类"}</Label>
+          <Select key="income-category-select" value={selectedIncomeId} onValueChange={v=>{if(isIncomeCategoryId(v))setIncomeId(v);}} disabled={isSubmitting}>
+            <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {!incomeCategories.some(c=>c.id===selectedIncomeId) && <SelectItem value={selectedIncomeId}>{incomeCategoryLabel(selectedIncomeId,categories,lang)}</SelectItem>}
+              {incomeCategories.map(c=><SelectItem key={c.id} value={c.id}>{lang==="en"?c.name_en:c.name}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </div>
+      ) : txType !== "transfer" && (
+      <div key="expense-category" className="space-y-1.5">
         <div className="flex items-center justify-between">
           <Label>{t.form.category}</Label>
           {isUncertain("category") && (
@@ -376,7 +413,8 @@ export function ExpenseForm({
         </div>
         <Select
           value={category}
-          onValueChange={(v) => handleCategoryChange(v as ExpenseCategory)}
+          key="expense-category-select"
+          onValueChange={(v) => {if(EXPENSE_CATEGORIES.includes(v as ExpenseCategory))handleCategoryChange(v as ExpenseCategory);}}
           disabled={isSubmitting}
         >
           <SelectTrigger className={cn("w-full", highlightClass("category"))}>
@@ -391,6 +429,8 @@ export function ExpenseForm({
           </SelectContent>
         </Select>
       </div>
+
+      )}
 
       {/* Collapsible More Options for beginners */}
       {compactDefault && (
@@ -414,25 +454,6 @@ export function ExpenseForm({
 
       {showAdvanced && (
         <div className="space-y-4 pt-1">
-          {/* Transaction Type Switcher */}
-          <div className="grid grid-cols-4 gap-1 rounded-lg border border-border bg-secondary/40 p-1">
-            {typeOptions.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setTxType(opt.id)}
-                className={cn(
-                  "rounded-md py-1.5 text-xs font-medium transition-colors",
-                  txType === opt.id
-                    ? "bg-background text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-
           {/* Account(s) + Date */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
@@ -441,13 +462,15 @@ export function ExpenseForm({
                   ? lang === "en"
                     ? "From Account"
                     : "转出账户"
+                  : txType === "income" || txType === "refund"
+                  ? (lang === "en" ? "Receiving account" : "到账账户")
                   : lang === "en"
                     ? "Account / Payment"
                     : "支付账户"}
               </Label>
               <Select value={accountId} onValueChange={setAccountId} disabled={isSubmitting}>
                 <SelectTrigger className="w-full">
-                  <SelectValue />
+                  <SelectValue placeholder={lang==="en"?"Choose account":"选择账户"} />
                 </SelectTrigger>
                 <SelectContent>
                   {accounts.map((acc) => (
@@ -482,7 +505,7 @@ export function ExpenseForm({
               <Label>{lang === "en" ? "To Account" : "转入账户"}</Label>
               <Select value={toAccountId} onValueChange={setToAccountId} disabled={isSubmitting}>
                 <SelectTrigger className="w-full">
-                  <SelectValue />
+                  <SelectValue placeholder={lang==="en"?"Choose account":"选择账户"} />
                 </SelectTrigger>
                 <SelectContent>
                   {accounts.map((acc) => (
@@ -495,7 +518,7 @@ export function ExpenseForm({
             </div>
           )}
 
-          {subCategories.length > 0 && (
+          {txType !== "income" && txType !== "transfer" && subCategories.length > 0 && (
             <div className="space-y-1.5">
               <Label>{lang === "en" ? "Subcategory (Optional)" : "二级分类（可选）"}</Label>
               <Select
@@ -618,10 +641,10 @@ export function ExpenseForm({
               <div className="inline-flex items-center gap-1">
                 <Input
                   type="number"
-                  min={1}
+                  min={0}
                   max={120}
                   value={warrantyMonths}
-                  onChange={(e) => setWarrantyMonths(Number(e.target.value) || 12)}
+                  onChange={(e) => setWarrantyMonths(Math.min(120, Math.max(0, Math.trunc(Number(e.target.value) || 0))))}
                   className="h-7 w-16 font-mono text-xs"
                 />
                 <span className="text-muted-foreground">

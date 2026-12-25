@@ -1,5 +1,6 @@
 "use client";
 
+import { LocalReceiptImage } from "@/components/expenses/LocalReceiptImage";
 import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -35,6 +36,8 @@ import {
   BatchExpenseEditor,
   type BatchRow,
 } from "@/components/expenses/BatchExpenseEditor";
+import { resolveStatementAccount, applyStatementAccount } from "@/lib/statement-flow";
+import { extractedType, incomeCategoryId } from "@/lib/income";
 import { QuickVoiceLog } from "@/components/scan/QuickVoiceLog";
 import {
   compressReceiptImage,
@@ -67,7 +70,7 @@ import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
 type ScanStage = "idle" | "processing" | "review" | "saved";
-const CLIENT_PROMPT_VERSION = "v2.2";
+const CLIENT_PROMPT_VERSION = "v2.5";
 
 function ScanPageContent() {
   const { t, lang } = useI18n();
@@ -124,8 +127,9 @@ function ScanPageContent() {
   const [isDragging, setIsDragging] = useState(false);
 
   const populateExtractedList = useCallback(
-    async (list: ReceiptExtractionResult[]) => {
-      const rules = await db.rules.toArray();
+    async (list: ReceiptExtractionResult[], img: CompressedImage, hash: string | null, dHash: string | null) => {
+      const [rules,accounts,history] = await Promise.all([db.rules.toArray(),db.accounts.toArray(),db.expenses.filter(e=>!e.is_deleted && e.status==="confirmed" && e.type==="transfer" && (e.ledger_id??"local-default")===activeLedgerId && (e.user_id===userId||e.user_id==="local")).toArray()]);
+      const statementId=resolveStatementAccount(list,accounts);
 
       if (list.length > 1) {
         setBatchRows(
@@ -139,23 +143,27 @@ function ScanPageContent() {
               },
               rules
             );
-            return {
+            return applyStatementAccount({
               _key: crypto.randomUUID(),
               selected: true,
+              type: extractedType(item),
+              category_id: extractedType(item)==="income" ? incomeCategoryId(item.income_category) : undefined,
               merchant_name: item.merchant_name,
               transaction_date: item.date || getTodayISO(),
               total_amount: item.total_amount,
               currency: item.currency,
               category: ruled.category,
               subcategory_id: ruled.subcategory_id,
-              account_id: ruled.account_id || "acc-octopus",
+              account_id: ruled.account_id,
+              statement_direction: item.statement_direction??"unknown",
+              statement_account_id: statementId,
               items: item.items,
               notes: "",
               tags: ruled.tags,
               is_warranty: Boolean(item.is_warranty),
               warranty_months: item.warranty_months || 0,
               uncertainFields: item.uncertain_fields ?? [],
-            };
+            },statementId,history,accounts);
           })
         );
         setFormKey((k) => k + 1);
@@ -202,13 +210,22 @@ function ScanPageContent() {
             new Set([
               ...ruled.tags,
               ...(needsInboxReview ? ["low-confidence"] : []),
+              ...(single.uncertain_fields?.includes("type") ? ["type-uncertain"] : []),
               ...(mCheck.checked && !mCheck.valid ? ["math-mismatch"] : []),
             ])
           );
 
+          const transfer = extractedType(single)==="transfer";
+          const accountPatch=statementId||transfer ? applyStatementAccount({
+            type:extractedType(single),merchant_name:single.merchant_name,currency:single.currency,
+            total_amount:single.total_amount,transaction_date:single.date||getTodayISO(),
+            statement_direction:single.statement_direction??"unknown",
+          },statementId,history,accounts) : {account_id:ruled.account_id||"acc-octopus",to_account_id:null};
           const nextInitial: Partial<ExpenseFormValues> = {
-            type: single.is_refund ? "refund" : "expense",
-            account_id: ruled.account_id || "acc-octopus",
+            type: extractedType(single),
+            category_id: extractedType(single)==="income" ? incomeCategoryId(single.income_category) : undefined,
+            account_id: accountPatch.account_id,
+            to_account_id: accountPatch.to_account_id,
             merchant_name: single.merchant_name,
             transaction_date: single.date || getTodayISO(),
             total_amount: single.total_amount,
@@ -231,7 +248,7 @@ function ScanPageContent() {
           setUncertainFields(single.uncertain_fields ?? []);
 
           // Smart Routing (Option A): Low confidence or math mismatch -> auto-stash in /inbox Review Queue
-          if (needsInboxReview) {
+          if (needsInboxReview && !transfer) {
             const baseAmt = convertAmount(
               single.total_amount,
               single.currency || primaryCurrency,
@@ -241,8 +258,9 @@ function ScanPageContent() {
             const draft = await localCreateExpense(
               {
                 ledger_id: activeLedgerId,
-                type: single.is_refund ? "refund" : "expense",
-                account_id: ruled.account_id || "acc-octopus",
+                type: extractedType(single),
+            category_id: extractedType(single)==="income" ? incomeCategoryId(single.income_category) : undefined,
+                account_id: nextInitial.account_id || "acc-octopus",
                 merchant_name: single.merchant_name || (lang === "en" ? "Unverified Receipt" : "待核对小票"),
                 transaction_date: single.date || getTodayISO(),
                 total_amount: single.total_amount,
@@ -262,10 +280,10 @@ function ScanPageContent() {
                 status: "draft",
               },
               {
-                imageBlob: compressed?.blob ?? null,
-                thumbnailBlob: compressed?.thumbnailBlob ?? null,
-                imageHash,
-                perceptualHash,
+                imageBlob: img.blob,
+                thumbnailBlob: img.thumbnailBlob,
+                imageHash: hash,
+                perceptualHash: dHash,
                 userId,
                 cloudSyncEnabled,
               }
@@ -285,8 +303,8 @@ function ScanPageContent() {
           } else {
             setAutoDraftId(null);
             setRoutedToInboxReason(null);
-            setQuickConfirmMode(true);
-            setShowFullForm(false);
+            setQuickConfirmMode(extractedType(single)==="expense" && !needsInboxReview);
+            setShowFullForm(extractedType(single)!=="expense");
           }
         }
 
@@ -298,10 +316,7 @@ function ScanPageContent() {
     [
       activeLedgerId,
       cloudSyncEnabled,
-      compressed,
-      imageHash,
       lang,
-      perceptualHash,
       primaryCurrency,
       rates,
       userId,
@@ -329,7 +344,7 @@ function ScanPageContent() {
             const list = JSON.parse(cached.result_json) as ReceiptExtractionResult[];
             if (Array.isArray(list) && list.length > 0) {
               setCacheHit(true);
-              await populateExtractedList(list);
+              await populateExtractedList(list, img, hash, dHash);
               return;
             }
           } catch {
@@ -342,6 +357,7 @@ function ScanPageContent() {
       if (!navigator.onLine) {
         await localCreateExpense(
           {
+            ledger_id: activeLedgerId,
             type: "expense",
             account_id: "acc-octopus",
             merchant_name:
@@ -386,9 +402,8 @@ function ScanPageContent() {
           if (res.status === 429) {
             throw new Error("RATE_LIMIT");
           }
-          if (res.status === 500 || res.status === 503) {
-            throw new Error("UNCONFIGURED");
-          }
+          if (res.status === 504) throw new Error("TIMEOUT");
+          if (res.status === 500 || res.status === 503) throw new Error("UNAVAILABLE");
           throw new Error("EXTRACT_FAILED");
         }
 
@@ -409,7 +424,7 @@ function ScanPageContent() {
           });
         }
 
-        await populateExtractedList(list);
+        await populateExtractedList(list, img, hash, dHash);
       } catch (err) {
         logOnboardEvent("first_scan_fail");
         setBatchRows(null);
@@ -421,13 +436,13 @@ function ScanPageContent() {
             ? lang === "en"
               ? "Daily or short-term scan limit reached (resets at midnight). You can fill in the form below right away."
               : "当前识别次数达到上限（次日 0 点恢复）。你可以直接填写下方表单保存。"
-            : code === "UNCONFIGURED"
+            : code === "UNAVAILABLE" || code === "TIMEOUT"
               ? lang === "en"
-                ? "Automatic scanning is not configured on this deployment. You can still enter expenses manually below."
+                ? "Automatic scanning is temporarily unavailable or timed out. Fill in the form manually and save before leaving."
                 : "当前部署尚未开启识别服务，你可以直接手动填写下方金额与商家。"
               : lang === "en"
-                ? "Could not read this photo clearly. Your photo is safely saved locally — fill in the fields below or pick a clearer photo."
-                : "这张图片暂未识别成功。你的照片已保存在本地，可以直接填写下方表单保存，或换一张更清晰的照片重试。"
+                ? "Could not read this photo clearly. Your photo remains in this form. Fill in the fields and save before leaving, or pick a clearer photo."
+                : "这张图片暂未识别成功。照片仍在当前表单，请填写并在离开前保存，或更换清晰照片。"
         );
         setInitialValues({
           type: "expense",
@@ -447,11 +462,11 @@ function ScanPageContent() {
       }
     },
     [
+      activeLedgerId,
       cloudSyncEnabled,
       lang,
       populateExtractedList,
       primaryCurrency,
-      t.scan.extractFailed,
       t.scan.extracting,
       userId,
     ]
@@ -478,7 +493,7 @@ function ScanPageContent() {
       try {
         let targetFile = file;
         if (pdf) {
-          const rendered = await renderPdfToImageFile(file, { maxPages: 2 });
+          const rendered = await renderPdfToImageFile(file, { maxPages: 1 });
           targetFile = rendered.file;
           setPdfNotice(
             lang === "en"
@@ -527,14 +542,14 @@ function ScanPageContent() {
 
   useEffect(() => {
     // Handle Quick Ingest deep links (/scan?ingest=1&merchant=...&amount=...)
-    if (searchParams.get("ingest") === "1" && !shareConsumedRef.current) {
+    if ((searchParams.get("ingest") === "1" || searchParams.get("type")==="income") && !shareConsumedRef.current) {
       shareConsumedRef.current = true;
       const m = searchParams.get("merchant") || "";
       const a = Number(searchParams.get("amount") || 0);
       const c = (searchParams.get("currency") || primaryCurrency) as ExpenseFormValues["currency"];
       const d = searchParams.get("date") || getTodayISO();
       setInitialValues({
-        type: "expense",
+        type: searchParams.get("type")==="income" ? "income" : "expense",
         account_id: "acc-octopus",
         merchant_name: m,
         total_amount: a,
@@ -575,7 +590,7 @@ function ScanPageContent() {
     if (file) void handleFile(file);
   };
 
-  const handleManualEntry = () => {
+  const handleManualEntry = (type: "expense" | "income" = "expense") => {
     setCompressed(null);
     setImageHash(null);
     setPerceptualHash(null);
@@ -591,7 +606,8 @@ function ScanPageContent() {
     setSaveError(null);
     setUncertainFields([]);
     setInitialValues({
-      type: "expense",
+      type,
+      category_id: type==="income" ? incomeCategoryId() : undefined,
       account_id: "acc-octopus",
       merchant_name: "",
       transaction_date: getTodayISO(),
@@ -857,12 +873,13 @@ function ScanPageContent() {
           <Button
             type="button"
             variant="ghost"
-            onClick={handleManualEntry}
+            onClick={() => handleManualEntry(searchParams.get("type")==="income" ? "income" : "expense")}
             className="w-full gap-2 text-xs text-muted-foreground hover:text-foreground"
           >
             <PenLine className="h-3.5 w-3.5" />
             {t.scan.manualEntry}
           </Button>
+          <Button type="button" variant="outline" onClick={()=>handleManualEntry("income")} className="w-full gap-2 text-xs">{lang==="en"?"Record income":"记收入"}</Button>
         </div>
       )}
 
@@ -870,7 +887,7 @@ function ScanPageContent() {
         <Card className="border-border shadow-none">
           <CardContent className="flex flex-col items-center justify-center gap-4 py-12">
             {compressed && (
-              <img
+              <LocalReceiptImage
                 src={compressed.dataUrl}
                 alt="Receipt preview"
                 className="max-h-48 rounded-lg border border-border object-contain opacity-60"
@@ -923,7 +940,7 @@ function ScanPageContent() {
           {compressed && (
             <Card className="border-border shadow-none">
               <CardContent className="flex flex-col sm:flex-row items-center gap-4 py-4">
-                <img
+                <LocalReceiptImage
                   src={compressed.dataUrl}
                   alt="Receipt"
                   className="h-36 w-28 rounded-md border border-border object-cover bg-secondary shrink-0"
@@ -984,7 +1001,7 @@ function ScanPageContent() {
 
           {extractError && (
             <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-              {extractError}
+              {extractError.startsWith("Multi-page PDF:") ? <><p>{lang==="en"?"Use Statement Import to process every page of a multi-page statement. For receipts, split the PDF into individual receipts.":"多页流水账单请前往月结对账，以逐页处理。多页小票请按独立小票拆分。"}</p><Link href="/reconcile" className="underline">{lang==="en"?"Open Statement Import":"前往账单导入"}</Link></> : extractError}
             </div>
           )}
 

@@ -1,6 +1,11 @@
 "use client";
 
+import { attachReceiptMetadata, canAttachReceipt } from "@/lib/receipt-evidence";
+import { INCOME_CATEGORIES, normalizeCategoryId, validateConfirmedTransfer } from "@/lib/income";
 import Dexie, { type Table } from "dexie";
+import type { MetaBase, MetaConflict } from "@/lib/db/meta-model";
+import { allocateAmount, createFxSnapshot } from "@/lib/ledger-money";
+import { getCachedExchangeRates, getPrimaryCurrency } from "@/lib/exchange-rates";
 import type {
   Account,
   BudgetRecord,
@@ -10,6 +15,7 @@ import type {
   Expense,
   ExpenseCategory,
   ExpenseInput,
+  ExpenseItem,
   ExtractionCacheEntry,
   MonthlyClosure,
   RuleRecord,
@@ -41,7 +47,7 @@ export const DEFAULT_ACCOUNTS: Omit<Account, "created_at">[] = [
   { id: "acc-octopus", ledger_id: "local-default", name: "八达通 Octopus", type: "ewallet", currency: "HKD", opening_balance: 0, archived: false },
   { id: "acc-cash", ledger_id: "local-default", name: "现金 Cash", type: "cash", currency: "HKD", opening_balance: 0, archived: false },
   { id: "acc-bank", ledger_id: "local-default", name: "银行卡 Bank", type: "bank", currency: "HKD", opening_balance: 0, archived: false },
-  { id: "acc-credit", ledger_id: "local-default", name: "信用卡 Credit", type: "credit", currency: "HKD", opening_balance: 0, statement_day: 5, due_day: 25, archived: false },
+  { id: "acc-credit", ledger_id: "local-default", name: "信用卡 Credit", type: "credit", currency: "HKD", opening_balance: 0, archived: false },
   { id: "acc-alipay", ledger_id: "local-default", name: "支付宝 Alipay", type: "ewallet", currency: "CNY", opening_balance: 0, archived: false },
   { id: "acc-wechat", ledger_id: "local-default", name: "微信支付 WeChat", type: "ewallet", currency: "CNY", opening_balance: 0, archived: false },
 ];
@@ -81,6 +87,9 @@ class ReceiptTrackerDB extends Dexie {
   extraction_cache!: Table<ExtractionCacheEntry, string>;
   monthly_closures!: Table<MonthlyClosure, string>;
   sync_conflicts!: Table<SyncConflict, string>;
+  sync_meta_base!: Table<MetaBase, string>;
+  sync_meta_conflicts!: Table<MetaConflict, string>;
+  sync_state!: Table<{key:string;value:string},string>;
 
   constructor() {
     super("ReceiptTrackerLocalDB");
@@ -143,6 +152,7 @@ class ReceiptTrackerDB extends Dexie {
       monthly_closures: "month, closed_at",
       sync_conflicts: "id, expense_id, detected_at",
     });
+    this.version(4).stores({sync_meta_base:"key, owner_id, kind",sync_meta_conflicts:"key, owner_id, kind",sync_state:"key"});
   }
 }
 
@@ -153,7 +163,7 @@ export const db = new ReceiptTrackerDB();
  */
 export async function ensureSeedData(): Promise<void> {
   const accCount = await db.accounts.count();
-  if (accCount === 0) {
+  if (accCount === 0 && !(await db.sync_meta_base.where("kind").equals("accounts").count())) {
     const now = new Date().toISOString();
     await db.accounts.bulkPut(
       DEFAULT_ACCOUNTS.map((a) => ({ ...a, created_at: now }))
@@ -161,9 +171,13 @@ export async function ensureSeedData(): Promise<void> {
   }
 
   const catCount = await db.categories.count();
-  if (catCount === 0) {
+  if (catCount === 0 && !(await db.sync_meta_base.where("kind").equals("categories").count())) {
     await db.categories.bulkPut(BUILTIN_CATEGORIES);
   }
+  const missingIncome = await db.categories.bulkGet(INCOME_CATEGORIES.map(c=>c.id));
+  const deletedIncome=new Set((await db.sync_meta_base.where("kind").equals("categories").filter(b=>b.payload===null).toArray()).map(b=>b.record_id));
+  const missing = INCOME_CATEGORIES.filter((c, i)=>!missingIncome[i]&&!deletedIncome.has(c.id));
+  if (missing.length) await db.categories.bulkPut(missing);
 }
 
 export async function requestPersistentStorage(): Promise<boolean> {
@@ -216,6 +230,32 @@ export async function saveLocalImage(
   return record;
 }
 
+/** Attach proof and modify the existing expense in one IndexedDB transaction. */
+export async function localAttachReceipt(
+  id: string,
+  ownerId: string,
+  ledgerId: string,
+  image: { blob: Blob; thumbnailBlob: Blob; sha256: string; perceptualHash: string },
+  cloudSyncEnabled: boolean,
+): Promise<Expense> {
+  return db.transaction("rw", db.expenses, db.receipt_images, db.sync_queue, async () => {
+    const existing = await db.expenses.get(id);
+    if (!existing || (existing.user_id !== "local" && existing.user_id !== ownerId) ||
+        (existing.ledger_id ?? "local-default") !== ledgerId || !canAttachReceipt(existing)) {
+      throw new Error("Receipt already exists or expense is unavailable");
+    }
+    const saved = await saveLocalImage(image.blob, image.sha256, image.thumbnailBlob);
+    const updated = attachReceiptMetadata(existing, saved.id, image.sha256, image.perceptualHash,
+      new Date().toISOString(), cloudSyncEnabled);
+    await db.expenses.put(updated);
+    if (updated.sync_status === "pending") {
+      await db.sync_queue.add({ entity_type: "expense", entity_id: id, action: "upsert",
+        created_at: updated.updated_at, retries: 0 });
+    }
+    return updated;
+  });
+}
+
 export async function getLocalImageBlob(
   id: string,
   preferThumbnail = false
@@ -230,10 +270,13 @@ export async function getLocalImageBlob(
  * Deletes orphaned image blobs not referenced by any active expense.
  */
 export async function cleanupOrphanImages(): Promise<number> {
+  return db.transaction("rw",db.expenses,db.receipt_images,db.sync_conflicts,async()=>{
   const allExpenses = await db.expenses.toArray();
   const usedIds = new Set(
     allExpenses.map((e) => e.local_image_id).filter(Boolean) as string[]
   );
+  const conflicts=await db.sync_conflicts.toArray();
+  for(const conflict of conflicts)for(const snapshot of [conflict.local_snapshot,conflict.remote_snapshot])if(snapshot.local_image_id)usedIds.add(snapshot.local_image_id);
   const allImages = await db.receipt_images.toArray();
   const orphanIds = allImages
     .filter((img) => !usedIds.has(img.id))
@@ -243,6 +286,38 @@ export async function cleanupOrphanImages(): Promise<number> {
     await db.receipt_images.bulkDelete(orphanIds);
   }
   return orphanIds.length;
+  });
+}
+
+function currentFxSnapshot(amount: number, currency: Currency) {
+  const cached = getCachedExchangeRates();
+  return createFxSnapshot(amount, currency, getPrimaryCurrency(), cached.rates, cached.date);
+}
+
+/** Never replace an already-synced or linked receipt with unrelated rows. */
+export async function localSplitExpense(id: string, groups: {category: ExpenseCategory; items: ExpenseItem[]}[], owner: string, cloudSyncEnabled: boolean): Promise<void> {
+  if (cloudSyncEnabled) throw new Error("Category split is currently available for local-only records.");
+  await db.transaction("rw", db.expenses, db.statement_txns, async () => {
+    const original = await db.expenses.get(id);
+    if (!original || original.is_deleted || original.status !== "confirmed" || (original.type ?? "expense") !== "expense" ||
+      original.sync_status !== "local_only" || original.sync_base_version !== undefined || original.receipt_image_path ||
+      (original.user_id !== owner && original.user_id !== "local") || original.match_status === "matched")
+      throw new Error("This record cannot safely be split.");
+    const linked = await db.statement_txns.filter(t => t.matched_expense_id === id || (t.matched_expense_ids ?? []).includes(id)).count();
+    const refunds = await db.expenses.filter(e => e.parent_id === id && !e.is_deleted).count();
+    if (linked || refunds || groups.length < 2) throw new Error("Remove linked transactions before splitting.");
+    if (JSON.stringify(groups.flatMap(g => g.items).map(i => JSON.stringify(i)).sort()) !== JSON.stringify(original.items.map(i => JSON.stringify(i)).sort())) throw new Error("Receipt items changed; reopen the receipt.");
+    const weights = groups.map(g => g.items.reduce((sum, item) => sum + item.total_price, 0));
+    const totals = allocateAmount(original.total_amount, weights);
+    const bases = original.base_amount !== undefined ? allocateAmount(original.base_amount, weights) : [];
+    const now = new Date().toISOString();
+    await db.expenses.bulkAdd(groups.map((group, i) => ({
+      ...original, id: crypto.randomUUID(), category: group.category, category_id: 'cat-' + group.category,
+      subcategory_id: null, items: group.items, total_amount: totals[i], base_amount: bases[i],
+      notes: [original.notes, "Split from " + id].filter(Boolean).join("\n"), version: 1, created_at: now, updated_at: now,
+    })));
+    await db.expenses.delete(id);
+  });
 }
 
 export async function localCreateExpense(
@@ -257,22 +332,14 @@ export async function localCreateExpense(
     pendingExtract?: boolean;
   }
 ): Promise<Expense> {
+  validateConfirmedTransfer(input);
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
-  let localImageId: string | null = null;
 
-  if (options?.imageBlob) {
-    const savedImg = await saveLocalImage(
-      options.imageBlob,
-      options.imageHash || "",
-      options.thumbnailBlob ?? undefined
-    );
-    localImageId = savedImg.id;
-  }
-
+  const syncAllowed = options?.cloudSyncEnabled && input.ledger_id !== "sandbox";
   const syncStatus = options?.pendingExtract
     ? "pending_extract"
-    : options?.cloudSyncEnabled
+    : syncAllowed
       ? "pending"
       : "local_only";
 
@@ -288,22 +355,21 @@ export async function localCreateExpense(
     transaction_date: input.transaction_date,
     total_amount: input.total_amount,
     currency: input.currency,
-    fx_rate: input.fx_rate,
-    base_amount: input.base_amount,
+    ...currentFxSnapshot(input.total_amount, input.currency),
     category: input.category,
-    category_id: input.category_id || `cat-${input.category}`,
+    category_id: normalizeCategoryId(input.type, input.category, input.category_id),
     subcategory_id: input.subcategory_id ?? null,
     items: input.items,
     notes: input.notes,
     tags: input.tags,
     receipt_image_path: null,
-    local_image_id: localImageId,
+    local_image_id: null,
     image_hash: options?.imageHash ?? null,
     perceptual_hash: options?.perceptualHash ?? null,
     match_status: input.match_status || "unmatched",
     import_batch_id: input.import_batch_id ?? null,
     is_warranty: Boolean(input.is_warranty),
-    warranty_months: input.warranty_months ?? (input.is_warranty ? 12 : 0),
+    warranty_months: input.warranty_months ?? 0,
     is_recurring: Boolean(input.is_recurring),
     status: input.status,
     sync_status: syncStatus,
@@ -313,7 +379,18 @@ export async function localCreateExpense(
     updated_at: now,
   };
 
-  await db.transaction("rw", db.expenses, db.sync_queue, async () => {
+  await db.transaction("rw", db.expenses, db.sync_queue, db.receipt_images, async () => {
+    if (expense.type === "refund" && expense.parent_id) {
+      const parent = await db.expenses.get(expense.parent_id);
+      if (!parent || parent.is_deleted || parent.status !== "confirmed" || (parent.type ?? "expense") !== "expense" ||
+        parent.currency !== expense.currency || (parent.ledger_id || "local-default") !== expense.ledger_id ||
+        (parent.user_id !== expense.user_id && parent.user_id !== "local") ||
+        (parent.account_id || "acc-octopus") !== expense.account_id) throw new Error("Invalid refund source");
+      const refunded = (await db.expenses.filter(e => e.parent_id === parent.id && e.type === "refund" && !e.is_deleted && e.status === "confirmed").toArray()).reduce((sum, e) => sum + Math.round(e.total_amount * 100), 0);
+      if (Math.round(expense.total_amount * 100) <= 0 || refunded + Math.round(expense.total_amount * 100) > Math.round(parent.total_amount * 100)) throw new Error("Refund exceeds the remaining original expense");
+    }
+    // Evidence and its ledger row must commit or roll back together.
+    if (options?.imageBlob) expense.local_image_id = (await saveLocalImage(options.imageBlob, options.imageHash || "", options.thumbnailBlob ?? undefined)).id;
     await db.expenses.put(expense);
     if (syncStatus === "pending" || syncStatus === "pending_extract") {
       await db.sync_queue.add({
@@ -343,19 +420,10 @@ export async function localCreateBatchExpenses(
   }
 ): Promise<Expense[]> {
   if (inputs.length === 0) return [];
+  inputs.forEach(validateConfirmedTransfer);
   const now = new Date().toISOString();
 
-  let localImageId: string | null = null;
-  if (options?.imageBlob) {
-    const savedImg = await saveLocalImage(
-      options.imageBlob,
-      options.imageHash || "",
-      options.thumbnailBlob ?? undefined
-    );
-    localImageId = savedImg.id;
-  }
-
-  const syncStatus = options?.cloudSyncEnabled ? "pending" : "local_only";
+  const syncStatus = options?.cloudSyncEnabled && inputs.every((input) => input.ledger_id !== "sandbox") ? "pending" : "local_only";
 
   const records: Expense[] = inputs.map((input) => ({
     id: crypto.randomUUID(),
@@ -369,22 +437,21 @@ export async function localCreateBatchExpenses(
     transaction_date: input.transaction_date,
     total_amount: input.total_amount,
     currency: input.currency,
-    fx_rate: input.fx_rate,
-    base_amount: input.base_amount,
+    ...currentFxSnapshot(input.total_amount, input.currency),
     category: input.category,
-    category_id: input.category_id || `cat-${input.category}`,
+    category_id: normalizeCategoryId(input.type, input.category, input.category_id),
     subcategory_id: input.subcategory_id ?? null,
     items: input.items,
     notes: input.notes,
     tags: input.tags,
     receipt_image_path: null,
-    local_image_id: localImageId,
+    local_image_id: null,
     image_hash: options?.imageHash ?? null,
     perceptual_hash: options?.perceptualHash ?? null,
     match_status: input.match_status || "unmatched",
     import_batch_id: input.import_batch_id ?? null,
     is_warranty: Boolean(input.is_warranty),
-    warranty_months: input.warranty_months ?? (input.is_warranty ? 12 : 0),
+    warranty_months: input.warranty_months ?? 0,
     is_recurring: Boolean(input.is_recurring),
     status: input.status,
     sync_status: syncStatus,
@@ -394,7 +461,11 @@ export async function localCreateBatchExpenses(
     updated_at: now,
   }));
 
-  await db.transaction("rw", db.expenses, db.sync_queue, async () => {
+  await db.transaction("rw", db.expenses, db.sync_queue, db.receipt_images, async () => {
+    if (options?.imageBlob) {
+      const saved = await saveLocalImage(options.imageBlob, options.imageHash || "", options.thumbnailBlob ?? undefined);
+      for (const record of records) record.local_image_id = saved.id;
+    }
     await db.expenses.bulkPut(records);
     if (syncStatus === "pending") {
       await db.sync_queue.bulkAdd(
@@ -417,24 +488,29 @@ export async function localUpdateExpense(
   updates: Partial<ExpenseInput>,
   cloudSyncEnabled = false
 ): Promise<Expense | null> {
+  return db.transaction("rw",db.expenses,db.sync_queue,async()=>{
   const existing = await db.expenses.get(id);
   if (!existing) return null;
 
   const now = new Date().toISOString();
+  const amount = updates.total_amount ?? existing.total_amount;
+  const currency = updates.currency ?? existing.currency;
+  const changed = amount !== existing.total_amount || currency !== existing.currency;
+  const fx = changed ? currentFxSnapshot(amount, currency) : { base_currency: existing.base_currency, base_amount: existing.base_amount, fx_rate: existing.fx_rate, fx_rate_date: existing.fx_rate_date };
+  validateConfirmedTransfer({...existing,...updates});
   const updated: Expense = {
     ...existing,
     ...updates,
-    category_id: updates.category
-      ? `cat-${updates.category}`
-      : existing.category_id,
+    ...fx,
+    category_id: normalizeCategoryId(updates.type ?? existing.type, updates.category ?? existing.category,
+      updates.category_id ?? (updates.category && updates.category !== existing.category ? undefined : existing.category_id)),
     version: (existing.version ?? 1) + 1,
-    sync_status: cloudSyncEnabled ? "pending" : existing.sync_status,
+    sync_status: existing.sync_status === "pending_extract" && updates.status !== "confirmed" ? "pending_extract" : (cloudSyncEnabled || existing.sync_base_version !== undefined || existing.sync_status === "synced" || existing.sync_status === "pending" ? "pending" : "local_only"),
     updated_at: now,
   };
 
-  await db.transaction("rw", db.expenses, db.sync_queue, async () => {
     await db.expenses.put(updated);
-    if (cloudSyncEnabled) {
+    if (updated.sync_status==="pending") {
       await db.sync_queue.add({
         entity_type: "expense",
         entity_id: id,
@@ -443,18 +519,14 @@ export async function localUpdateExpense(
         retries: 0,
       });
     }
-  });
-
   return updated;
+  });
 }
 
 export async function localDeleteExpense(
   id: string,
   cloudSyncEnabled = false
 ): Promise<void> {
-  const existing = await db.expenses.get(id);
-  if (!existing) return;
-
   const now = new Date().toISOString();
   await db.transaction(
     "rw",
@@ -462,9 +534,10 @@ export async function localDeleteExpense(
     db.receipt_images,
     db.sync_queue,
     async () => {
+      const existing=await db.expenses.get(id);if(!existing)return;
       // Always write a soft-delete tombstone if this record was ever synced to cloud,
       // even if cloudSyncEnabled is temporarily turned off (prevents resurrection on re-enable).
-      if (existing.sync_status === "synced" || (cloudSyncEnabled && existing.user_id !== "local")) {
+      if (existing.sync_base_version !== undefined || existing.sync_status === "synced" || existing.sync_status === "pending" || (cloudSyncEnabled && existing.ledger_id !== "sandbox")) {
         await db.expenses.update(id, {
           is_deleted: true,
           sync_status: "pending",
@@ -500,7 +573,8 @@ export async function localSaveBudget(
   currency: Currency,
   rollover = false
 ): Promise<void> {
-  if (monthlyLimit <= 0) {
+  if (!Number.isFinite(monthlyLimit) || monthlyLimit < 0) throw new Error("Invalid budget limit");
+  if (monthlyLimit === 0) {
     await db.budgets.delete(category);
     return;
   }
@@ -515,7 +589,11 @@ export async function localSaveBudget(
 }
 
 export async function localClearAllData(): Promise<void> {
-  await db.delete();
-  await db.open();
-  await ensureSeedData();
+  // Avoid deleting the IndexedDB database itself: another open tab can block
+  // deletion or retain a closed connection. Clear and reseed atomically instead.
+  await db.transaction("rw", db.tables, async () => {
+    await Promise.all(db.tables.map(table => table.clear()));
+    await ensureSeedData();
+  });
+  if(typeof window!=="undefined"){for(const key of Object.keys(localStorage))if(key.startsWith("rt_last_synced_at_v4:"))localStorage.removeItem(key);}
 }

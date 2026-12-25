@@ -17,7 +17,7 @@ import {
   type Expense,
   type ExpenseCategory,
 } from "@/lib/types/expense";
-import { localCreateBatchExpenses, localDeleteExpense } from "@/lib/db/dexie";
+import { localSplitExpense } from "@/lib/db/dexie";
 import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 
@@ -124,31 +124,10 @@ export function SplitTools({ expense, onSplitComplete }: SplitToolsProps) {
 
     setSplitting(true);
     try {
-      const newInputs = Array.from(grouped.entries()).map(([cat, items]) => ({
-        merchant_name: expense.merchant_name,
-        transaction_date: expense.transaction_date,
-        total_amount: Number(
-          items.reduce((s, it) => s + it.total_price, 0).toFixed(2)
-        ),
-        currency: expense.currency,
-        category: cat,
-        items,
-        notes: expense.notes
-          ? `${expense.notes} (split)`
-          : `Split from ${expense.merchant_name}`,
-        tags: expense.tags,
-        is_warranty: expense.is_warranty,
-        warranty_months: expense.warranty_months,
-        is_recurring: expense.is_recurring,
-        status: "confirmed" as const,
-      }));
-
-      await localCreateBatchExpenses(newInputs, {
-        userId,
-        cloudSyncEnabled,
-      });
-      await localDeleteExpense(expense.id, cloudSyncEnabled);
+      await localSplitExpense(expense.id, Array.from(grouped.entries()).map(([category, items]) => ({category, items})), userId, cloudSyncEnabled);
       onSplitComplete();
+    } catch {
+      setSplitError(lang === "en" ? "Cannot split this record safely. Only unlinked local-only expenses can be split." : "此记录暂不能安全拆分，仅支持未关联、未同步的本地支出。");
     } finally {
       setSplitting(false);
     }

@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   HardDrive,
   Smartphone,
-  HelpCircle,
   RotateCcw,
   Eye,
   Share2,

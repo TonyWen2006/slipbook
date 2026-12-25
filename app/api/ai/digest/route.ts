@@ -3,7 +3,10 @@ import { resolveTextProvider } from "@/lib/ai-provider";
 import { verifyApiToken, verifySameOrigin } from "@/lib/api-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 
+import { aiFailure, readRequestJson, requestAIContent } from "@/lib/ai-response";
+
 export const runtime = "nodejs";
+export const maxDuration = 30;
 
 /**
  * V3 AI Weekly / Monthly Digest:
@@ -12,13 +15,6 @@ export const runtime = "nodejs";
  */
 export async function POST(request: Request) {
   try {
-    const rateLimited = checkRateLimit(request, {
-      keyPrefix: "ai-digest",
-      limit: 20,
-      windowMs: 10 * 60 * 1000,
-    });
-    if (rateLimited) return rateLimited;
-
     if (!verifySameOrigin(request) || !verifyApiToken(request.headers.get("x-rt-token"))) {
       return NextResponse.json(
         { success: false, error: "Invalid or expired request token. Please refresh." },
@@ -34,10 +30,18 @@ export async function POST(request: Request) {
       );
     }
 
-    const body = await request.json();
+    const body = await readRequestJson(request);
     const summary = body?.summary ?? {};
+    if (JSON.stringify(summary).length > 30_000) return NextResponse.json({success: false, error: "Summary too large."}, {status: 400});
     const lang = body?.lang === "en" ? "en" : "zh";
     const periodType = body?.periodType === "monthly" ? "monthly" : "weekly";
+
+    const rateLimited = await checkRateLimit(request, {
+      keyPrefix: "ai-digest",
+      limit: 20,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (rateLimited) return rateLimited;
 
     const requestBody: Record<string, unknown> = {
       model: config.model,
@@ -64,32 +68,10 @@ export async function POST(request: Request) {
       requestBody.enable_thinking = false;
     }
 
-    const res = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-    });
-
-    const json = await res.json();
-    if (!res.ok) {
-      return NextResponse.json(
-        { success: false, error: json?.error?.message || "Digest failed" },
-        { status: 500 }
-      );
-    }
-
-    const insight = String(json?.choices?.[0]?.message?.content ?? "").trim();
+    const insight = await requestAIContent(config, requestBody);
     return NextResponse.json({ success: true, insight });
   } catch (err) {
-    return NextResponse.json(
-      {
-        success: false,
-        error: err instanceof Error ? err.message : "Digest generation failed",
-      },
-      { status: 500 }
-    );
+    const failure = aiFailure(err);
+    return NextResponse.json({success:false,error:failure.error},{status:failure.status});
   }
 }

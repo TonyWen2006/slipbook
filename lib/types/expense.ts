@@ -67,6 +67,7 @@ export interface Account {
   opening_balance: number;
   statement_day?: number;
   due_day?: number;
+  payment_due_date?: string; // Exact due date explicitly entered from a real statement.
   archived: boolean;
   created_at: string;
 }
@@ -81,6 +82,7 @@ export interface CategoryRecord {
   kind: "expense" | "income";
   color: string;
   is_builtin: boolean;
+  archived?: boolean;
 }
 
 export const ExpenseItemSchema = z.object({
@@ -108,6 +110,8 @@ export interface Expense {
   currency: Currency;
   fx_rate?: number; // locked FX rate to primary currency at entry time
   base_amount?: number; // locked converted amount in primary currency
+  base_currency?: Currency; // absent on legacy records; never infer from current settings
+  fx_rate_date?: string;
   category: ExpenseCategory;
   category_id?: string;
   subcategory_id?: string | null;
@@ -127,6 +131,8 @@ export interface Expense {
   sync_status: SyncStatus;
   is_deleted?: boolean;
   version?: number;
+  sync_base_version?: number; // version last successfully read from server
+  sync_base_updated_at?: string;
   created_at: string;
   updated_at: string;
 }
@@ -154,6 +160,7 @@ export interface StatementTxn {
   match_status: "unmatched" | "matched" | "pending" | "ignored";
   import_batch_id: string;
   raw_note?: string;
+  suggested_type?: TransactionType;
   created_at: string;
 }
 
@@ -241,6 +248,10 @@ export const ReceiptExtractionSchema = z.object({
   currency: z.enum(CURRENCIES).catch("HKD").default("HKD"),
   category: z.enum(EXPENSE_CATEGORIES).catch("other").default("other"),
   items: z.array(ExpenseItemSchema).default([]),
+  type: z.enum(["expense","income","refund","transfer"]).optional(),
+  statement_account: z.enum(["octopus","alipay","wechat","bank","credit","cash","unknown"]).optional(),
+  statement_direction: z.enum(["in","out","unknown"]).optional(),
+  income_category: z.enum(["salary","bonus","freelance","scholarship","allowance","gift","investment","other"]).optional(),
   is_refund: z.boolean().catch(false).default(false),
   is_warranty: z.boolean().catch(false).default(false),
   warranty_months: z.coerce.number().int().min(0).max(120).catch(0).default(0),

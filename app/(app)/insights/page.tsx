@@ -22,7 +22,9 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { db } from "@/lib/db/dexie";
-import { detectSubscriptions } from "@/lib/subscriptions";
+import { localDateISO } from "@/lib/spending-trends";
+import { detectSubscriptions, upcomingSubscriptions } from "@/lib/subscriptions";
+import { warrantyExpiry } from "@/lib/reminders";
 import { convertAmount } from "@/lib/exchange-rates";
 import {
   CATEGORY_BADGE_STYLES,
@@ -34,12 +36,15 @@ import { cn } from "@/lib/utils";
 
 type InsightTab = "prices" | "subscriptions" | "warranty";
 
+const EMPTY_QUERY_ROWS: never[] = [];
+
 export default function InsightsPage() {
-  const { t, lang } = useI18n();
-  const { primaryCurrency, rates, activeLedgerId } = useLocalApp();
+  const { lang } = useI18n();
+  const { primaryCurrency, rates, activeLedgerId, userId } = useLocalApp();
 
   const [tab, setTab] = useState<InsightTab>("prices");
   const [itemQuery, setItemQuery] = useState("");
+  const [now] = useState(() => Date.now());
 
   const allExpenses =
     useLiveQuery(
@@ -50,12 +55,12 @@ export default function InsightsPage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId &&
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId &&
               e.status !== "draft"
           )
           .toArray(),
-      [activeLedgerId]
-    ) ?? [];
+      [activeLedgerId, userId]
+    ) ?? EMPTY_QUERY_ROWS;
 
   // 1. Item-level Price Tracker data
   const allLineItems = useMemo(() => {
@@ -117,21 +122,22 @@ export default function InsightsPage() {
   }, [matchedItems, primaryCurrency, rates]);
 
   // 2. Recurring Subscriptions
+  const today = localDateISO(new Date(now));
   const subscriptions = useMemo(
-    () => detectSubscriptions(allExpenses),
-    [allExpenses]
+    () => detectSubscriptions(allExpenses, today),
+    [allExpenses, today]
   );
 
   const monthlyFixedCost = useMemo(
     () =>
-      subscriptions.reduce((sum, s) => {
+      upcomingSubscriptions(subscriptions, today).reduce((sum, s) => {
         const monthly =
           s.cadence === "yearly" ? s.average_amount / 12 : s.average_amount;
         return (
           sum + convertAmount(monthly, s.currency, primaryCurrency, rates)
         );
       }, 0),
-    [subscriptions, primaryCurrency, rates]
+    [subscriptions, primaryCurrency, rates, today]
   );
 
   // 3. Warranty Vault
@@ -354,6 +360,7 @@ export default function InsightsPage() {
               <p className="text-2xl font-bold font-mono">
                 {formatMoney(monthlyFixedCost, primaryCurrency)}
               </p>
+              <p className="text-xs text-muted-foreground">{lang === "en" ? "Excludes past-due, unverified renewals; yearly charges averaged over 12 months." : "不含已过预计日期且尚未核实的扣款；年付按十二个月平均。"}</p>
             </CardContent>
           </Card>
 
@@ -369,7 +376,7 @@ export default function InsightsPage() {
             <div className="divide-y divide-border rounded-xl border border-border bg-card">
               {subscriptions.map((sub) => (
                 <div
-                  key={sub.merchant_name}
+                  key={sub.id}
                   className="flex items-center justify-between gap-4 px-4 py-3.5"
                 >
                   <div className="space-y-1">
@@ -392,6 +399,10 @@ export default function InsightsPage() {
                             ? "Monthly"
                             : "月付"}
                       </Badge>
+                    </div>
+                    <div className="flex flex-wrap gap-1 text-xs text-muted-foreground">
+                      <span>{sub.manual ? (lang === "en" ? "Marked recurring" : "手动标记") : (lang === "en" ? `Detected · ${sub.occurrences} payments` : `自动识别 · ${sub.occurrences} 次扣款`)}</span>
+                      {sub.next_expected_date < today && <Badge variant="outline" className="text-amber-600">{lang === "en" ? "Past due · unverified" : "已过预计日期 · 待核实"}</Badge>}
                     </div>
                     <p className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                       <CalendarClock className="h-3.5 w-3.5" />
@@ -426,13 +437,10 @@ export default function InsightsPage() {
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {warrantyExpenses.map((exp) => {
-                const months = exp.warranty_months || 12;
-                const expiry = new Date(exp.transaction_date);
-                expiry.setMonth(expiry.getMonth() + months);
-                const daysLeft = Math.ceil(
-                  (expiry.getTime() - Date.now()) / 86400000
-                );
-                const active = daysLeft > 0;
+                const months = exp.warranty_months;
+                const expiry = warrantyExpiry(exp);
+                const daysLeft = expiry ? Math.round((Date.parse(expiry) - Date.parse(today)) / 86400000) : undefined;
+                const active = daysLeft !== undefined && daysLeft >= 0;
 
                 return (
                   <Card
@@ -458,7 +466,9 @@ export default function InsightsPage() {
                             : "border-border text-muted-foreground"
                         )}
                       >
-                        {active
+                        {daysLeft === undefined
+                          ? lang === "en" ? "Unknown expiry" : "到期日未知"
+                          : active
                           ? lang === "en"
                             ? `${daysLeft}d left`
                             : `剩 ${daysLeft} 天`
@@ -469,7 +479,7 @@ export default function InsightsPage() {
                     </CardHeader>
                     <CardContent className="flex items-center justify-between text-xs pt-1">
                       <span className="text-muted-foreground">
-                        {months} {lang === "en" ? "months warranty" : "个月质保"}
+                        {expiry ? `${months} ${lang === "en" ? "months warranty" : "个月保修"}` : lang === "en" ? "Warranty period not recorded" : "保修期限未填写"}
                       </span>
                       <span className="font-mono font-semibold text-sm">
                         {formatMoney(exp.total_amount, exp.currency)}

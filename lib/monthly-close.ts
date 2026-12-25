@@ -1,3 +1,4 @@
+import { convertAmount, FALLBACK_RATES } from "@/lib/exchange-rates";
 import {
   computeTwoWayReconciliation,
   type TwoWayReconciliationReport,
@@ -36,8 +37,9 @@ export function computeMonthlyCloseSummary(params: {
   expenses: Expense[];
   statementTxns: StatementTxn[];
   primaryCurrency: Currency;
+  rates?: Record<string, number>;
 }): MonthlyCloseSummary {
-  const { month, expenses, statementTxns, primaryCurrency } = params;
+  const { month, expenses, statementTxns, primaryCurrency, rates = FALLBACK_RATES } = params;
   const [, mm] = month.split("-");
   const monthNum = Number(mm || 1);
   const monthLabelZh = `${monthNum} 月`;
@@ -51,17 +53,20 @@ export function computeMonthlyCloseSummary(params: {
     (e) =>
       !e.is_deleted &&
       (e.type ?? "expense") === "expense" &&
+      e.status === "confirmed" &&
       (e.transaction_date || "").startsWith(month)
   );
 
   const monthTxns = statementTxns.filter(
     (t) =>
-      t.direction === "out" &&
+      t.direction === "out" && t.suggested_type !== "transfer" &&
       t.match_status !== "ignored" &&
       (t.txn_time || "").startsWith(month)
   );
 
   const report = computeTwoWayReconciliation(monthTxns, monthExpenses);
+  const hasReceipt = (e: Expense) => Boolean(e.local_image_id || e.receipt_image_path);
+  const drafts = expenses.filter((e) => !e.is_deleted && e.status === "draft" && e.transaction_date.startsWith(month));
 
   if (monthTxns.length > 0) {
     const matched = report.statementResults.filter(
@@ -73,23 +78,27 @@ export function computeMonthlyCloseSummary(params: {
     const pendingReview = report.statementResults.filter(
       (r) => r.bucket === "pending_review"
     );
-    const unmatched = report.statementResults.filter(
-      (r) => r.bucket === "unmatched"
-    );
+    // Coverage is actual linked proof, not just a matching ledger entry. A tentative
+    // candidate is not proof of this statement transaction until confirmed.
+    const withoutEvidence = report.statementResults.filter((r) => {
+      const linked = r.comboExpenses ?? (r.bestExpense ? [r.bestExpense] : []);
+      return !r.confirmed || linked.length === 0 || !linked.every(hasReceipt);
+    });
 
     const missingReceiptAmount = Number(
-      unmatched.reduce((s, r) => s + r.txn.amount, 0).toFixed(2)
+      withoutEvidence.reduce((s, r) => s + convertAmount(r.txn.amount, r.txn.currency, primaryCurrency, rates), 0).toFixed(2)
     );
-    const unresolvedIds = [
-      ...unmatched.map((r) => r.txn.id),
+    const unresolvedIds = [...new Set([
+      ...withoutEvidence.map((r) => r.txn.id),
       ...mismatches.map((r) => r.txn.id),
       ...pendingReview.map((r) => r.txn.id),
-    ];
+      ...drafts.map((e) => e.id),
+    ])];
     const totalCount = monthTxns.length;
-    const matchedCount = matched.length;
+    const matchedCount = matched.filter((r) => r.confirmed).length;
     const pendingCount = unresolvedIds.length;
     const evidenceCoveragePct =
-      totalCount > 0 ? Math.round((matchedCount / totalCount) * 100) : 100;
+      totalCount > 0 ? Math.round(((totalCount - withoutEvidence.length) / totalCount) * 100) : 100;
 
     return {
       month,
@@ -99,7 +108,7 @@ export function computeMonthlyCloseSummary(params: {
       totalCount,
       matchedCount,
       pendingCount,
-      missingReceiptCount: unmatched.length,
+      missingReceiptCount: withoutEvidence.length,
       missingReceiptAmount,
       amountMismatchCount: mismatches.length,
       ledgerOnlyCount: report.ledgerOnlyExpenses.length,
@@ -119,10 +128,9 @@ export function computeMonthlyCloseSummary(params: {
   const withoutEvidence = monthExpenses.filter(
     (e) => !e.local_image_id && !e.receipt_image_path
   );
-  const drafts = monthExpenses.filter((e) => e.status === "draft");
 
   const missingReceiptAmount = Number(
-    withoutEvidence.reduce((s, e) => s + e.total_amount, 0).toFixed(2)
+    withoutEvidence.reduce((s, e) => s + convertAmount(e.total_amount, e.currency, primaryCurrency, rates), 0).toFixed(2)
   );
   const evidenceCoveragePct =
     totalCount > 0 ? Math.round((withEvidence.length / totalCount) * 100) : 100;
@@ -141,7 +149,7 @@ export function computeMonthlyCloseSummary(params: {
     ledgerOnlyCount: 0,
     evidenceCoveragePct,
     currency: primaryCurrency,
-    unresolvedIds: withoutEvidence.map((e) => e.id),
+    unresolvedIds: [...new Set([...withoutEvidence.map((e) => e.id), ...drafts.map((e) => e.id)])],
     report,
   };
 }

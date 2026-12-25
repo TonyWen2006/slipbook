@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
+import { LocalReceiptImage } from "@/components/expenses/LocalReceiptImage";
 import {
   Search,
   X,
@@ -33,6 +34,9 @@ import {
   ExpenseForm,
   type ExpenseFormValues,
 } from "@/components/expenses/ExpenseForm";
+import { ReceiptAttachment } from "@/components/expenses/ReceiptAttachment";
+import { canAttachReceipt } from "@/lib/receipt-evidence";
+import { incomeCategoryLabel } from "@/lib/income";
 import { SplitTools } from "@/components/expenses/SplitTools";
 import {
   db,
@@ -57,17 +61,31 @@ import { useI18n } from "@/lib/i18n";
 import { useLocalApp } from "@/lib/local-mode";
 import { cn } from "@/lib/utils";
 
+const EMPTY_QUERY_ROWS: never[] = [];
+
 export default function ExpensesPage() {
   const { t, lang } = useI18n();
   const { cloudSyncEnabled, isOnline, userId, triggerSync, activeLedgerId } =
     useLocalApp();
 
+  const [txFilter, setTxFilter] = useState("all");
+  const incomeCategories = useLiveQuery(()=>db.categories.filter(c=>c.kind==="income").toArray(),[]) ?? EMPTY_QUERY_ROWS;
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("all");
   const [accountFilter, setAccountFilter] = useState("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [onlyReimburse, setOnlyReimburse] = useState(false);
+  const [onlyMissingReceipt, setOnlyMissingReceipt] = useState(false);
+  const detailRequest = useRef(0);
+  const activeDetailId = useRef<string | null>(null);
+  const previewRef = useRef<string | null>(null);
+
+  useEffect(() => () => {
+    ++detailRequest.current;
+    activeDetailId.current = null;
+    if (previewRef.current?.startsWith("blob:")) URL.revokeObjectURL(previewRef.current);
+  }, []);
 
   const [selected, setSelected] = useState<Expense | null>(null);
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
@@ -89,12 +107,12 @@ export default function ExpensesPage() {
           .filter(
             (e) =>
               !e.is_deleted &&
-              (e.ledger_id || "local-default") === activeLedgerId
+              (e.user_id === "local" || e.user_id === userId) && (e.ledger_id || "local-default") === activeLedgerId
           )
           .toArray(),
-      [activeLedgerId]
-    ) ?? [];
-  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? [];
+      [activeLedgerId, userId]
+    ) ?? EMPTY_QUERY_ROWS;
+  const accounts = useLiveQuery(() => db.accounts.toArray(), []) ?? EMPTY_QUERY_ROWS;
   const accountMap = useMemo(
     () => new Map(accounts.map((a) => [a.id, a.name])),
     [accounts]
@@ -108,7 +126,9 @@ export default function ExpensesPage() {
   const expenses = useMemo(() => {
     const kw = search.trim().toLowerCase();
     return allExpenses.filter((e) => {
-      if (category !== "all" && e.category !== category) return false;
+      if (txFilter !== "all" && (e.type ?? "expense") !== txFilter) return false;
+      if (onlyMissingReceipt && !canAttachReceipt(e)) return false;
+      if (category !== "all" && (txFilter==="income" ? (e.category_id?.startsWith("income-") ? e.category_id : "income-other")!==category : e.category !== category)) return false;
       if (accountFilter !== "all" && e.account_id !== accountFilter) return false;
       if (startDate && e.transaction_date < startDate) return false;
       if (endDate && e.transaction_date > endDate) return false;
@@ -130,35 +150,40 @@ export default function ExpensesPage() {
       }
       return true;
     });
-  }, [allExpenses, search, category, accountFilter, startDate, endDate, onlyReimburse]);
+  }, [allExpenses, search, category, accountFilter, startDate, endDate, onlyReimburse, onlyMissingReceipt, txFilter]);
 
+  const releasePreview = () => {
+    if (previewRef.current?.startsWith("blob:")) URL.revokeObjectURL(previewRef.current);
+    previewRef.current = null;
+    setImagePreviewUrl(null);
+  };
   const openDetail = async (expense: Expense) => {
+    const request = ++detailRequest.current;
+    activeDetailId.current = expense.id;
+    releasePreview();
     setSelected(expense);
     setDrawerError(null);
-    setImagePreviewUrl(null);
-
-    if (expense.local_image_id) {
-      setLoadingImage(true);
-      const blob = await getLocalImageBlob(expense.local_image_id, true);
-      if (blob) {
-        setImagePreviewUrl(URL.createObjectURL(blob));
-        setLoadingImage(false);
-        return;
-      }
-    }
-
-    if (expense.receipt_image_path && isOnline) {
-      setLoadingImage(true);
-      const url = await getReceiptSignedUrl(expense.receipt_image_path);
+    setLoadingImage(Boolean(expense.local_image_id || expense.receipt_image_path));
+    try {
+      const blob = expense.local_image_id ? await getLocalImageBlob(expense.local_image_id, true) : null;
+      if (request !== detailRequest.current) return;
+      const url = blob ? URL.createObjectURL(blob) : expense.receipt_image_path && isOnline
+        ? await getReceiptSignedUrl(expense.receipt_image_path) : null;
+      if (request !== detailRequest.current) return;
+      previewRef.current = url;
       setImagePreviewUrl(url);
-      setLoadingImage(false);
+    } catch {
+      // Leave the preview unavailable; the expense itself is still editable.
+    } finally {
+      if (request === detailRequest.current) setLoadingImage(false);
     }
   };
 
   const closeDetail = () => {
-    if (imagePreviewUrl?.startsWith("blob:")) {
-      URL.revokeObjectURL(imagePreviewUrl);
-    }
+    ++detailRequest.current;
+    activeDetailId.current = null;
+    releasePreview();
+    setLoadingImage(false);
     setSelected(null);
     setImagePreviewUrl(null);
     setDrawerError(null);
@@ -204,6 +229,7 @@ export default function ExpensesPage() {
       return;
     }
 
+    try {
     await localCreateExpense(
       {
         ledger_id: activeLedgerId,
@@ -223,6 +249,10 @@ export default function ExpensesPage() {
       },
       { userId, cloudSyncEnabled }
     );
+    } catch {
+      setDrawerError(lang === "en" ? "Refund exceeds the remaining amount or the original expense is invalid." : "退款超过原支出剩余额度，或原记录无效。");
+      return;
+    }
     closeDetail();
   };
 
@@ -257,12 +287,14 @@ export default function ExpensesPage() {
   };
 
   const resetFilters = () => {
+    setTxFilter("all");
     setSearch("");
     setCategory("all");
     setAccountFilter("all");
     setStartDate("");
     setEndDate("");
     setOnlyReimburse(false);
+    setOnlyMissingReceipt(false);
   };
 
   const hasFilters = Boolean(
@@ -271,7 +303,7 @@ export default function ExpensesPage() {
       accountFilter !== "all" ||
       startDate ||
       endDate ||
-      onlyReimburse
+      onlyReimburse || onlyMissingReceipt || txFilter !== "all"
   );
 
   return (
@@ -282,6 +314,7 @@ export default function ExpensesPage() {
         </h1>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <Button asChild size="sm" variant="outline"><Link href="/scan?type=income">{lang==="en"?"Record income":"记收入"}</Link></Button>
           <Button
             variant="outline"
             size="sm"
@@ -390,7 +423,7 @@ export default function ExpensesPage() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{t.expenses.allCategories}</SelectItem>
-                {EXPENSE_CATEGORIES.map((cat) => (
+                {txFilter==="income" ? incomeCategories.map(c=><SelectItem key={c.id} value={c.id}>{lang==="en"?c.name_en:c.name}</SelectItem>) : EXPENSE_CATEGORIES.map((cat) => (
                   <SelectItem key={cat} value={cat}>
                     {t.categories[cat]}
                   </SelectItem>
@@ -441,6 +474,12 @@ export default function ExpensesPage() {
               #reimburse / 报销
             </button>
 
+            <button type="button" aria-pressed={onlyMissingReceipt}
+              onClick={() => setOnlyMissingReceipt(v => !v)}
+              className={cn("rounded-full border px-2.5 py-0.5 text-xs font-medium",
+                onlyMissingReceipt ? "border-primary bg-primary text-primary-foreground" : "border-border text-muted-foreground")}>
+              {lang === "en" ? "Missing receipt" : "缺少凭证"}
+            </button>
             {hasFilters && (
               <Button
                 variant="ghost"
@@ -455,6 +494,11 @@ export default function ExpensesPage() {
         </CardContent>
       </Card>
 
+      <div className="flex flex-wrap gap-1 rounded-lg bg-secondary/50 p-1">
+        {[["all","全部","All"],["expense","支出","Expense"],["income","收入","Income"],["refund","退款","Refund"],["transfer","转账","Transfer"]].map(([id,zh,en])=>
+          <button key={id} type="button" aria-pressed={txFilter===id} onClick={()=>{setTxFilter(id);setCategory("all");}}
+            className={cn("flex-1 rounded-md px-2 py-2 text-xs font-medium",txFilter===id?"bg-background shadow-sm":"text-muted-foreground")}>{lang==="en"?en:zh}</button>)}
+      </div>
       {expenses.length === 0 ? (
         <Card className="border-border shadow-none">
           <CardContent className="flex flex-col items-center justify-center gap-3 py-14 text-center">
@@ -488,7 +532,7 @@ export default function ExpensesPage() {
                         CATEGORY_BADGE_STYLES[expense.category]
                       )}
                     >
-                      {t.categories[expense.category]}
+                      {txType==="income" ? incomeCategoryLabel(expense.category_id,incomeCategories,lang) : t.categories[expense.category]}
                     </Badge>
                     {txType !== "expense" && (
                       <Badge variant="secondary" className="text-[10px]">
@@ -585,6 +629,15 @@ export default function ExpensesPage() {
               </div>
             </div>
 
+            {canAttachReceipt(selected) && (
+              <div className="rounded-lg border border-border p-3 space-y-2">
+                <p className="text-xs text-muted-foreground">{lang === "en" ? "No receipt attached" : "此笔账目尚无小票凭证"}</p>
+                <ReceiptAttachment key={selected.id} expense={selected} onAttached={updated => {
+                  if (activeDetailId.current === updated.id) void openDetail(updated);
+                }} />
+              </div>
+            )}
+
             {(selected.local_image_id || selected.receipt_image_path) && (
               <div className="space-y-1.5">
                 <p className="text-xs font-medium text-muted-foreground">
@@ -602,7 +655,7 @@ export default function ExpensesPage() {
                     rel="noreferrer"
                     className="block overflow-hidden rounded-lg border border-border bg-secondary"
                   >
-                    <img
+                    <LocalReceiptImage
                       src={imagePreviewUrl}
                       alt={selected.merchant_name}
                       className="max-h-60 w-full object-contain"
@@ -646,7 +699,7 @@ export default function ExpensesPage() {
               </div>
             )}
 
-            <SplitTools expense={selected} onSplitComplete={closeDetail} />
+            {(selected.type??"expense")==="expense" && <SplitTools expense={selected} onSplitComplete={closeDetail} />}
 
             {drawerError && (
               <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
@@ -666,6 +719,7 @@ export default function ExpensesPage() {
                 total_amount: selected.total_amount,
                 currency: selected.currency,
                 category: selected.category,
+                category_id: selected.category_id,
                 subcategory_id: selected.subcategory_id,
                 items: selected.items,
                 notes: selected.notes,

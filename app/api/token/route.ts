@@ -23,7 +23,7 @@ export async function GET(request: Request) {
     );
   }
 
-  const limited = checkRateLimit(request, {
+  const limited = await checkRateLimit(request, {
     keyPrefix: "api-token",
     limit: 60,
     windowMs: 10 * 60 * 1000,
@@ -31,5 +31,5 @@ export async function GET(request: Request) {
   if (limited) return limited;
 
   const { token, expiresAt } = signApiToken();
-  return NextResponse.json({ token, expiresAt });
+  return NextResponse.json({ token, expiresAt }, {headers: {"Cache-Control": "no-store"}});
 }

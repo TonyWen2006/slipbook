@@ -32,7 +32,9 @@ export async function renderPdfToImageFile(
   const loadingTask = pdfjs.getDocument({ data: new Uint8Array(arrayBuffer) });
   const pdf = await loadingTask.promise;
 
-  const renderedPages = Math.min(pdf.numPages, maxPages);
+  try {
+  if (pdf.numPages > maxPages) throw new Error("Multi-page PDF: use Statement Import for every page, or split a multi-page receipt into individual receipts.");
+  const renderedPages = pdf.numPages;
   const pageCanvases: HTMLCanvasElement[] = [];
   let totalHeight = 0;
   let maxCanvasWidth = 0;
@@ -89,4 +91,5 @@ export async function renderPdfToImageFile(
     pageCount: pdf.numPages,
     renderedPages,
   };
+  } finally { await loadingTask.destroy(); }
 }

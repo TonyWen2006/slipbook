@@ -57,7 +57,8 @@ interface LocalAppContextValue {
   isOfflineFx: boolean;
   syncing: boolean;
   lastSyncedAt: string | null;
-  triggerSync: () => Promise<SyncResult>;
+  triggerSync: (extractOffline?:boolean) => Promise<SyncResult>;
+  syncError: string | null;
   refreshRates: () => Promise<void>;
   onboarding: OnboardingState;
   isSandbox: boolean;
@@ -85,6 +86,7 @@ const LocalAppContext = createContext<LocalAppContextValue>({
   isOfflineFx: true,
   syncing: false,
   lastSyncedAt: null,
+  syncError: null,
   triggerSync: async () => ({
     pushed: 0,
     pulled: 0,
@@ -111,6 +113,7 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
   const [rates, setRates] = useState<Record<string, number>>(FALLBACK_RATES);
   const [ratesDate, setRatesDate] = useState("offline");
   const [syncing, setSyncing] = useState(false);
+  const [syncError,setSyncError]=useState<string|null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [onboarding, setOnboarding] = useState<OnboardingState>(() =>
     createDefaultOnboardingState()
@@ -141,34 +144,35 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
   }, [installPromptEvent]);
 
   const setCloudSyncEnabled = useCallback((enabled: boolean) => {
-    setCloudSyncState(enabled);
+    setCloudSyncState(enabled && userId !== "local");
     if (typeof window !== "undefined") {
-      localStorage.setItem(CLOUD_SYNC_KEY, enabled ? "true" : "false");
+      localStorage.setItem(`${CLOUD_SYNC_KEY}:${userId}`, enabled ? "true" : "false");
     }
-  }, []);
+  }, [userId]);
 
   const setPrimaryCurrency = useCallback((c: Currency) => {
     setPrimaryCurrencyState(c);
     savePrimaryCurrency(c);
   }, []);
 
-  const triggerSync = useCallback(async (): Promise<SyncResult> => {
+  const triggerSync = useCallback(async (extractOffline=true): Promise<SyncResult> => {
     setSyncing(true);
     try {
-      const result = cloudSyncEnabled
-        ? await syncWithSupabase()
+      const result = cloudSyncEnabled && !onboarding.sandbox
+        ? await syncWithSupabase(extractOffline)
         : {
             pushed: 0,
             pulled: 0,
             conflicts: 0,
-            extractedOffline: await processOfflineExtractions(),
+            extractedOffline: extractOffline ? await processOfflineExtractions(userId, onboarding.sandbox ? SANDBOX_LEDGER_ID : REAL_LEDGER_ID) : 0,
           };
-      setLastSyncedAt(getLastSyncedAt());
+      setLastSyncedAt(getLastSyncedAt(userId));
+      setSyncError(result.error??null);
       return result;
     } finally {
       setSyncing(false);
     }
-  }, [cloudSyncEnabled]);
+  }, [cloudSyncEnabled, userId, onboarding.sandbox]);
 
   const refreshRates = useCallback(async () => {
     const updated = await refreshExchangeRates(true);
@@ -180,6 +184,8 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
     setIsOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
     setPrimaryCurrencyState(getPrimaryCurrency());
     setLastSyncedAt(getLastSyncedAt());
+    const refreshSettings=()=>setPrimaryCurrencyState(getPrimaryCurrency());
+    window.addEventListener("rt-settings-changed",refreshSettings);
 
     // Detect standalone PWA + iOS Safari for 7-day eviction protection guidance
     const standalone =
@@ -202,10 +208,6 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
     setRates(cached.rates);
     setRatesDate(cached.date);
 
-    const savedSync = localStorage.getItem(CLOUD_SYNC_KEY);
-    if (savedSync === "true") {
-      setCloudSyncState(true);
-    }
 
     void ensureSeedData();
     requestPersistentStorage().then(setStoragePersisted);
@@ -221,9 +223,8 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
         if (data.user) {
           setUserId(data.user.id);
           setUserEmail(data.user.email ?? null);
-          if (savedSync === null) {
-            setCloudSyncState(true);
-          }
+          setLastSyncedAt(getLastSyncedAt(data.user.id));
+          setCloudSyncState(localStorage.getItem(`${CLOUD_SYNC_KEY}:${data.user.id}`) === "true");
         }
       });
 
@@ -233,9 +234,13 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
         if (session?.user) {
           setUserId(session.user.id);
           setUserEmail(session.user.email ?? null);
+          setLastSyncedAt(getLastSyncedAt(session.user.id));
+          setCloudSyncState(localStorage.getItem(`${CLOUD_SYNC_KEY}:${session.user.id}`) === "true");
         } else {
           setUserId("local");
           setUserEmail(null);
+          setLastSyncedAt(null);
+          setSyncError(null);
           setCloudSyncState(false);
         }
       });
@@ -243,6 +248,7 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
     }
 
     return () => {
+      window.removeEventListener("rt-settings-changed",refreshSettings);
       unsubOnboarding();
       unsubAuth?.();
     };
@@ -279,10 +285,14 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
   }, [triggerSync]);
 
   useEffect(() => {
-    if (isOnline && userId !== "local" && cloudSyncEnabled) {
+    if (isOnline && userId !== "local" && cloudSyncEnabled && !onboarding.sandbox) {
       void triggerSync();
+      const refresh=()=>{if(document.visibilityState==="visible")void triggerSync(false);};
+      const timer=window.setInterval(refresh,60_000);
+      document.addEventListener("visibilitychange",refresh);
+      return()=>{clearInterval(timer);document.removeEventListener("visibilitychange",refresh);};
     }
-  }, [isOnline, userId, cloudSyncEnabled, triggerSync]);
+  }, [isOnline, userId, cloudSyncEnabled, triggerSync, onboarding.sandbox]);
 
   const isSandbox = Boolean(onboarding.sandbox);
   const activeLedgerId = isSandbox ? SANDBOX_LEDGER_ID : REAL_LEDGER_ID;
@@ -308,6 +318,7 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
         isOfflineFx: isOfflineRates(ratesDate),
         syncing,
         lastSyncedAt,
+        syncError,
         triggerSync,
         refreshRates,
         onboarding,

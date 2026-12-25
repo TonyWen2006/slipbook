@@ -25,7 +25,7 @@ const QuickIngestSchema = z.object({
  * Review Queue (/scan?ingest=...) so local-only users can confirm in 1 tap!
  */
 export async function POST(request: Request) {
-  const limited = checkRateLimit(request, {
+  const limited = await checkRateLimit(request, {
     keyPrefix: "quick-ingest",
     limit: 60,
     windowMs: 10 * 60 * 1000,

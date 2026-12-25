@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { extractJsonString, resolveVisionProvider } from "@/lib/ai-provider";
+import { resolveVisionProvider } from "@/lib/ai-provider";
 import { verifyApiToken, verifySameOrigin } from "@/lib/api-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 import {
@@ -11,36 +11,33 @@ import {
   type ReceiptExtractionResult,
 } from "@/lib/types/expense";
 
+import { aiFailure, parseModelJson, readRequestJson, requestAIContent } from "@/lib/ai-response";
+
 export const runtime = "nodejs";
 export const maxDuration = 30;
-export const PROMPT_VERSION = "v2.2";
+export const PROMPT_VERSION = "v2.5";
 
 const SYSTEM_PROMPT = `You are a fast, high-precision receipt and billing-statement extractor.
 The image may be EITHER:
 1) A single paper/digital receipt (extract 1 expense with its line items), OR
-2) A multi-transaction list / statement screenshot (e.g. Octopus 八達通, Alipay, WeChat Pay, Apple Pay, Bank statement — extract up to 30 expense rows).
+2) A multi-transaction list / statement screenshot (e.g. Octopus 八達通, Alipay, WeChat Pay, Apple Pay, Bank statement — extract all visible transaction rows).
 
 Rules:
-- Skip income, top-ups, and transfers-in (positive "+" amounts like 轉賬/增值/充值).
-- If the receipt is a REFUND or credit note (e.g. 退款/退貨/Refund/negative total), DO NOT skip it: include it with "is_refund": true and positive "total_amount".
+- Include income, expense, refund and own-account transfers. Set "type" to "income" for actual earnings, gifts or other receipts, "refund" for returned spending, "transfer" for explicit own-account transfers/top-ups, and "expense" for purchases.
+- Do not infer ownership from a generic transfer. If direction or type is uncertain, add "type" to uncertain_fields and leave confidence low; user checks it. Use positive amounts. For income set income_category to salary, bonus, freelance, scholarship, allowance, gift, investment or other.
+- Independently preserve the original signed direction relative to the account shown on the screenshot: statement_direction "in" for plus/credit received, "out" for minus/debit paid, "unknown" if unclear. Detect statement_account from the document itself: octopus, alipay, wechat, bank, credit, cash, unknown. Use the same account hint for each row on a single account statement. Never infer the other account from a generic transfer. On Octopus transaction history a green +1000 "八達通轉賬" is IN to Octopus (transfer, not income); a negative transfer is OUT. Do not reverse directions. If account or sign is unclear mark the field uncertain.
+- Legacy is_refund is true only for refunds.
 - For multi-transaction statement lists, keep "items": [] (do not duplicate merchant name into items).
 - For a single itemized receipt, extract line items cleanly AND include optional numeric "subtotal", "discount", "service_charge", "tax", "tip" if shown on the receipt so totals can be audited.
 - Supported currencies: ${CURRENCIES.join(", ")} (default "HKD" for Hong Kong merchants/Octopus, "CNY" for Mainland China).
 - Supported categories: ${EXPENSE_CATEGORIES.join(", ")}.
-- Set "is_warranty": true and "warranty_months": 12 ONLY for electronics, appliances, or durable goods.
+- Set "is_warranty": true ONLY if an actual warranty is explicitly documented. Extract the documented warranty_months; if unknown set 0 and mark warranty_months uncertain. Never assume a 12-month warranty.
 - If any field (like a cut-off date) is missing/unclear, leave it empty and add the field name to uncertain_fields.
 - Return ONLY compact valid JSON with no markdown:
-{"expenses":[{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"subtotal":0,"discount":0,"service_charge":0,"tax":0,"tip":0,"currency":"HKD","category":"other","items":[{"name":"","quantity":1,"unit_price":0,"total_price":0}],"is_refund":false,"is_warranty":false,"warranty_months":0,"confidence":"high","uncertain_fields":[]}]}`;
+{"expenses":[{"merchant_name":"","date":"YYYY-MM-DD","total_amount":0,"subtotal":0,"discount":0,"service_charge":0,"tax":0,"tip":0,"currency":"HKD","category":"other","items":[{"name":"","quantity":1,"unit_price":0,"total_price":0}],"type":"expense","income_category":"other","statement_account":"unknown","statement_direction":"unknown","is_refund":false,"is_warranty":false,"warranty_months":0,"confidence":"high","uncertain_fields":[]}]}`;
 
 export async function POST(request: Request) {
   try {
-    const rateLimited = checkRateLimit(request, {
-      keyPrefix: "receipt-extract",
-      limit: 30,
-      windowMs: 10 * 60 * 1000,
-    });
-    if (rateLimited) return rateLimited;
-
     const token = request.headers.get("x-rt-token");
     if (!verifySameOrigin(request) || !verifyApiToken(token)) {
       return NextResponse.json(
@@ -57,26 +54,31 @@ export async function POST(request: Request) {
       );
     }
 
-    const body = await request.json();
+    const body = await readRequestJson(request);
+    const statementPage = body.statementPage === true;
     const imageBase64 =
       typeof body?.imageBase64 === "string" ? body.imageBase64 : "";
 
-    if (!imageBase64 || !imageBase64.startsWith("data:image/")) {
+    if (imageBase64.length > 4_000_000 || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(imageBase64)) {
       return NextResponse.json(
         { success: false, error: "Invalid or missing receipt image." },
         { status: 400 }
       );
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 28000);
+    const rateLimited = await checkRateLimit(request, {
+      keyPrefix: "receipt-extract",
+      limit: 30,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (rateLimited) return rateLimited;
 
     const requestBody: Record<string, unknown> = {
       model: config.model,
       temperature: 0,
       max_tokens: 4096,
       messages: [
-        { role: "system", content: SYSTEM_PROMPT },
+        { role: "system", content: SYSTEM_PROMPT + (statementPage ? "\nThis is ONE page of an account statement. Return every actual transaction row, including repeated rows; never include balances, statement totals, or headers as transactions. If and only if the page contains no transactions, return {\"expenses\":[],\"no_transactions\":true}. If the page is unreadable, never claim no_transactions. If all rows cannot fit in the output, return {\"incomplete\":true,\"expenses\":[]} rather than returning a partial list." : "") },
         {
           role: "user",
           content: [
@@ -97,49 +99,11 @@ export async function POST(request: Request) {
       requestBody.enable_thinking = false;
     }
 
-    const apiRes = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-    }).finally(() => clearTimeout(timeoutId));
+    const rawContent = await requestAIContent(config, requestBody, 20_000);
+    // Never repair a truncated statement by silently discarding rows.
+    const rawParsed = parseModelJson(rawContent);
 
-    const apiJson = await apiRes.json();
-    if (!apiRes.ok) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            apiJson?.error?.message || `Vision API error (HTTP ${apiRes.status})`,
-        },
-        {
-          status:
-            apiRes.status >= 400 && apiRes.status < 600 ? apiRes.status : 500,
-        }
-      );
-    }
-
-    const rawContent: string = apiJson?.choices?.[0]?.message?.content ?? "";
-    let rawParsed: unknown;
-
-    try {
-      rawParsed = JSON.parse(extractJsonString(rawContent));
-    } catch (parseErr) {
-      // Self-repair call: ask model to fix truncated/malformed JSON once
-      const repaired = await repairMalformedJson(
-        config,
-        rawContent.slice(0, 3000),
-        parseErr instanceof Error ? parseErr.message : "Invalid JSON"
-      );
-      if (!repaired) {
-        throw new Error("AI output was truncated and could not be repaired.");
-      }
-      rawParsed = JSON.parse(extractJsonString(repaired));
-    }
-
+    if(statementPage && rawParsed && typeof rawParsed==="object" && "incomplete" in rawParsed && rawParsed.incomplete===true) return NextResponse.json({success:false,error:"Page contains too many transactions. Use CSV or split the page."},{status:422});
     let extractedList: ReceiptExtractionResult[] = [];
     if (Array.isArray(rawParsed)) {
       const batch = BatchReceiptExtractionSchema.safeParse({
@@ -159,7 +123,8 @@ export async function POST(request: Request) {
       if (single.success) extractedList = [single.data];
     }
 
-    if (extractedList.length === 0) {
+    const noTransactions = statementPage && rawParsed && typeof rawParsed === "object" && "no_transactions" in rawParsed && rawParsed.no_transactions === true && "expenses" in rawParsed && Array.isArray(rawParsed.expenses) && rawParsed.expenses.length === 0;
+    if (extractedList.length === 0 && !noTransactions) {
       return NextResponse.json(
         {
           success: false,
@@ -174,63 +139,12 @@ export async function POST(request: Request) {
       promptVersion: PROMPT_VERSION,
       data: {
         expenses: extractedList.map(normalizeExtraction),
+        ...(noTransactions ? {noTransactions:true} : {}),
       },
     });
   } catch (error) {
-    console.error("[/api/receipts/extract] error:", error);
-    return NextResponse.json(
-      {
-        success: false,
-        error:
-          error instanceof Error ? error.message : "Failed to extract receipt.",
-      },
-      { status: 500 }
-    );
-  }
-}
-
-async function repairMalformedJson(
-  config: { provider: string; apiKey: string; baseUrl: string; model: string },
-  brokenText: string,
-  errorMsg: string
-): Promise<string | null> {
-  try {
-    const body: Record<string, unknown> = {
-      model: config.model,
-      temperature: 0,
-      max_tokens: 2048,
-      messages: [
-        {
-          role: "system",
-          content:
-            "Fix the truncated or malformed JSON into valid JSON matching {\"expenses\":[...]}. Drop any incomplete trailing item. Output ONLY valid JSON.",
-        },
-        {
-          role: "user",
-          content: `Error: ${errorMsg}\nBroken JSON:\n${brokenText}`,
-        },
-      ],
-    };
-    if (config.provider === "deepseek") {
-      body.thinking = { type: "disabled" };
-      body.response_format = { type: "json_object" };
-    } else {
-      body.enable_thinking = false;
-    }
-
-    const res = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) return null;
-    const json = await res.json();
-    return json?.choices?.[0]?.message?.content ?? null;
-  } catch {
-    return null;
+    const failure = aiFailure(error);
+    return NextResponse.json({success:false,error:failure.error},{status:failure.status});
   }
 }
 
@@ -238,10 +152,12 @@ function normalizeExtraction(
   item: ReceiptExtractionResult
 ): ReceiptExtractionResult {
   const uncertain = new Set(item.uncertain_fields);
-  const date = item.date || getTodayISO();
+  const validDate = /^\d{4}-\d{2}-\d{2}$/.test(item.date) && Number.isFinite(Date.parse(item.date)) && new Date(item.date).toISOString().slice(0, 10) === item.date;
+  const date = validDate ? item.date : getTodayISO();
 
   if (!item.merchant_name) uncertain.add("merchant_name");
-  if (!item.date) uncertain.add("date");
+  if (!validDate) uncertain.add("date");
+  if (item.is_warranty && !item.warranty_months) uncertain.add("warranty_months");
   if (item.total_amount <= 0) uncertain.add("total_amount");
 
   const items = item.items.map((line) => {
@@ -274,7 +190,7 @@ function normalizeExtraction(
     total_amount: Math.abs(Number(item.total_amount.toFixed(2))),
     items,
     is_warranty: Boolean(item.is_warranty),
-    warranty_months: item.is_warranty ? item.warranty_months || 12 : 0,
+    warranty_months: item.is_warranty ? item.warranty_months : 0,
     confidence,
     uncertain_fields: uncertainFields,
   };
