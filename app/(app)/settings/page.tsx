@@ -1017,7 +1017,7 @@ export default function SettingsPage() {
                   <span>
                     {lang === "en"
                       ? "Sign out and keep your local data?"
-                      : "退出时是否保留本机数据？"}
+                      : "退出账号并保留本机数据？"}
                   </span>
                   <Button
                     size="sm"
@@ -1239,7 +1239,7 @@ export default function SettingsPage() {
                     <p className="text-destructive font-medium">
                       {lang === "en"
                         ? 'Save a separate full backup first. Type DELETE only after confirming it was saved:'
-                        : '清空前会自动导出完整 ZIP 备份。请输入 DELETE 确认清空：'}
+                        : '请先另存完整备份，确认文件保存成功后再输入 DELETE：'}
                     </p>
                     <label className="flex items-center gap-2"><input type="checkbox" checked={resetBackupSaved} onChange={e=>setResetBackupSaved(e.target.checked)}/>{lang==="en"?"I have saved a backup outside the app":"我已将备份保存至应用之外"}</label>
                     <div className="flex items-center gap-2">
