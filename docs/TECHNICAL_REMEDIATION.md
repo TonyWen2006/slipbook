@@ -35,3 +35,9 @@ The existing personal, local-first ledger remains the product. Small invite-by-s
 
 ## P2.5 — Beta release acceptance (planned)
 Mobile PWA and desktop smoke/regression tests; login, manual transaction types, imports, review, reconciliation, sync, export/restore, AI error handling. Verify no synthetic reminders or real user data modifications. Document known limitations and rollback release.
+
+### P2.5.1 - live desktop acceptance, 2026-12-25
+- Existing Beta account data and the tested browser ledger were empty; user authorized synthetic transactions in the actual deployed Beta real ledger. Manual income 1000 HKD to bank, bank-to-Octopus transfer 200 HKD, Octopus expense 35 HKD, and Octopus refund 10 HKD all saved. Dashboard income 1000, net spend 25, balance 975; bank 800 and Octopus 175 verified in settings. No real funds moved.
+- Live archive export initially blocked all four valid rows because offline FX provenance was stored as `offline` but backup validation required an ISO date. Allow this explicit sentinel while continuing to reject arbitrary invalid dates; preserve the actual locked rate and amount. Regression uses real default account/category metadata and all four transaction types.
+- Warranty vault and CSV no longer assume an undocumented 12-month warranty; share the reminder expiry calculation, including month-end clamping.
+- Full destructive reset/restore, repeat merge, corrupt archive rejection and authenticated multi-device sync remain separate live acceptance gates until confirmed.

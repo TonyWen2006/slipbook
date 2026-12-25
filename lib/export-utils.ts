@@ -4,6 +4,7 @@ import JSZip from "jszip";
 import { getLocalImageBlob } from "@/lib/db/dexie";
 import { getReceiptSignedUrl } from "@/lib/supabase/expenses";
 import { incomeCategoryLabel } from "@/lib/income";
+import { warrantyExpiry } from "@/lib/reminders";
 import type { Expense } from "@/lib/types/expense";
 
 function escapeCsvCell(value: unknown): string {
@@ -43,7 +44,7 @@ export function buildExpensesCsv(expenses: Expense[]): string {
     e.tags.join("; "),
     e.items.map((i) => `${i.name} x${i.quantity} (${i.total_price})`).join(" | "),
     e.notes,
-    e.is_warranty ? `${e.warranty_months || 12}m` : "",
+    e.is_warranty ? (warrantyExpiry(e) ? `${e.warranty_months}m` : "Unknown") : "",
     e.type??"expense",e.category_id??"",e.account_id??"",e.to_account_id??"",
   ]);
 

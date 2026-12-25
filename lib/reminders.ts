@@ -9,6 +9,13 @@ export function isValidReminderDate(value: unknown): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
+/** A marked warranty without a recorded duration has no knowable expiry. */
+export function warrantyExpiry(expense: Pick<Expense,"is_warranty"|"warranty_months"|"transaction_date">): string | undefined {
+  const months = expense.warranty_months;
+  if (!expense.is_warranty || !Number.isInteger(months) || !months || months < 1 || months > 120 || !isValidReminderDate(expense.transaction_date)) return undefined;
+  return addMonthsISO(expense.transaction_date, months);
+}
+
 /** Only explicit payment dates and confirmed, user-marked records produce reminders. */
 export function buildUpcomingReminders({ accounts, expenses, ledgerId, today, lang }: {
   accounts: Account[]; expenses: Expense[]; ledgerId: string; today: string; lang: string;
@@ -33,8 +40,7 @@ export function buildUpcomingReminders({ accounts, expenses, ledgerId, today, la
   }
   for (const e of confirmed) {
     const months = e.warranty_months;
-    if (!e.is_warranty || !Number.isInteger(months) || !months || months < 1 || months > 120) continue;
-    const date = addMonthsISO(e.transaction_date, months);
+    const date = warrantyExpiry(e);
     if (!inRange(date)) continue;
     list.push({uid:`warranty-${e.id}`,title:`${e.merchant_name} ${en?"Estimated warranty end":"预计保修到期"}`,description:en?`Based on purchase ${e.transaction_date} and recorded ${months}-month warranty.`:`根据购买日期 ${e.transaction_date} 及已记录的 ${months} 个月保修期计算。`,dateISO:date});
   }

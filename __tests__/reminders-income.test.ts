@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildUpcomingReminders, isValidReminderDate } from "@/lib/reminders";
+import { buildUpcomingReminders, isValidReminderDate, warrantyExpiry } from "@/lib/reminders";
+import { buildExpensesCsv } from "@/lib/export-utils";
 import { INCOME_OTHER_ID, safeIncomeCategoryId } from "@/lib/income";
 import type { Account, Expense } from "@/lib/types/expense";
 
@@ -26,6 +27,15 @@ describe("verified reminder sources",()=>{
   it("requires a confirmed expense and recorded warranty duration; clamps month end",()=>{
     expect(reminders([],[expense({is_warranty:true}),expense({id:"b",is_warranty:true,warranty_months:1,type:"income"})])).toEqual([]);
     expect(reminders([],[expense({transaction_date:"2026-10-31",is_warranty:true,warranty_months:3})])).toMatchObject([{dateISO:"2027-01-31",title:"Subscription Estimated warranty end"}]);
+  });
+  it("never manufactures a 12-month warranty in the vault or CSV",()=>{
+    const unknown=expense({is_warranty:true,warranty_months:0});
+    expect(warrantyExpiry(unknown)).toBeUndefined();
+    expect(buildExpensesCsv([unknown])).toContain(",Unknown,");
+    expect(buildExpensesCsv([unknown])).not.toContain("12m");
+    const known=expense({transaction_date:"2026-01-31",is_warranty:true,warranty_months:1});
+    expect(warrantyExpiry(known)).toBe("2026-02-28");
+    expect(buildExpensesCsv([known])).toContain(",1m,");
   });
 });
 

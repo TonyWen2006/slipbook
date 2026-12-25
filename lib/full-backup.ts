@@ -47,7 +47,8 @@ const BackupExpenseSchema=z.object({
   id,user_id:id.default("local"),ledger_id:id.default("local-default").refine(v=>v!=="sandbox"),
   type:z.enum(["expense","income","transfer","refund"]).default("expense"),account_id:id.optional(),to_account_id:optId,parent_id:optId,
   merchant_name:z.string(),transaction_date:date,total_amount:finite.nonnegative(),currency,
-  fx_rate:finite.positive().optional(),base_amount:finite.nonnegative().optional(),base_currency:currency.optional(),fx_rate_date:date.optional(),
+  // Offline rates deliberately record their provenance as "offline", not a fabricated date.
+  fx_rate:finite.positive().optional(),base_amount:finite.nonnegative().optional(),base_currency:currency.optional(),fx_rate_date:date.or(z.literal("offline")).optional(),
   category:z.enum(EXPENSE_CATEGORIES),category_id:id.optional(),subcategory_id:optId,items:z.array(item).default([]),notes:z.string().default(""),tags:z.array(z.string()).default([]),
   receipt_image_path:z.string().nullable().default(null),local_image_id:optId,image_hash:z.string().nullable().optional(),perceptual_hash:z.string().nullable().optional(),
   match_status:z.enum(["unmatched","matched","ignored"]).optional(),import_batch_id:optId,is_warranty:z.boolean().optional(),

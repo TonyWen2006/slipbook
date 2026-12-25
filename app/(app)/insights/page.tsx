@@ -24,6 +24,7 @@ import { Badge } from "@/components/ui/badge";
 import { db } from "@/lib/db/dexie";
 import { localDateISO } from "@/lib/spending-trends";
 import { detectSubscriptions, upcomingSubscriptions } from "@/lib/subscriptions";
+import { warrantyExpiry } from "@/lib/reminders";
 import { convertAmount } from "@/lib/exchange-rates";
 import {
   CATEGORY_BADGE_STYLES,
@@ -436,13 +437,10 @@ export default function InsightsPage() {
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {warrantyExpenses.map((exp) => {
-                const months = exp.warranty_months || 12;
-                const expiry = new Date(exp.transaction_date);
-                expiry.setMonth(expiry.getMonth() + months);
-                const daysLeft = Math.ceil(
-                  (expiry.getTime() - now) / 86400000
-                );
-                const active = daysLeft > 0;
+                const months = exp.warranty_months;
+                const expiry = warrantyExpiry(exp);
+                const daysLeft = expiry ? Math.round((Date.parse(expiry) - Date.parse(today)) / 86400000) : undefined;
+                const active = daysLeft !== undefined && daysLeft >= 0;
 
                 return (
                   <Card
@@ -468,7 +466,9 @@ export default function InsightsPage() {
                             : "border-border text-muted-foreground"
                         )}
                       >
-                        {active
+                        {daysLeft === undefined
+                          ? lang === "en" ? "Unknown expiry" : "到期日未知"
+                          : active
                           ? lang === "en"
                             ? `${daysLeft}d left`
                             : `剩 ${daysLeft} 天`
@@ -479,7 +479,7 @@ export default function InsightsPage() {
                     </CardHeader>
                     <CardContent className="flex items-center justify-between text-xs pt-1">
                       <span className="text-muted-foreground">
-                        {months} {lang === "en" ? "months warranty" : "个月质保"}
+                        {expiry ? `${months} ${lang === "en" ? "months warranty" : "个月保修"}` : lang === "en" ? "Warranty period not recorded" : "保修期限未填写"}
                       </span>
                       <span className="font-mono font-semibold text-sm">
                         {formatMoney(exp.total_amount, exp.currency)}

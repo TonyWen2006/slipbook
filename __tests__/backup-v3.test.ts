@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import JSZip from "jszip";
 import { buildBackupManifest, inspectBackupFile, restoreFullArchive, sanitizeBackupPayload, sha256Blob, shouldInsertOnMerge, type FullBackupDataPayload } from "@/lib/full-backup";
 import { BackupPasswordRequired, decryptBackupZip, encryptBackupZip, isEncryptedBackup } from "@/lib/backup-crypto";
+import { createFxSnapshot } from "@/lib/ledger-money";
+import { FALLBACK_RATES } from "@/lib/exchange-rates";
+import { DEFAULT_ACCOUNTS, BUILTIN_CATEGORIES } from "@/lib/db/dexie";
+import { INCOME_CATEGORIES } from "@/lib/income";
 
 const data:FullBackupDataPayload={expenses:[{id:"test-a",user_id:"local",ledger_id:"local-default",type:"income",merchant_name:"Synthetic",transaction_date:"2026-12-24",total_amount:50,currency:"HKD",category:"other",items:[],notes:"",tags:[],receipt_image_path:null,status:"confirmed",sync_status:"local_only",created_at:"",updated_at:""}],accounts:[],categories:[],rules:[],budgets:[],statement_txns:[],monthly_closures:[],reports:[{id:"report",period_type:"weekly",period_label:"7d",summary_json:"{}",insight_text:"Synthetic",created_at:""}],settings:{primaryCurrency:"HKD",lang:"zh"}};
 
@@ -17,6 +21,23 @@ async function fixture(options:{alterData?:boolean;alterImage?:boolean;alterThum
   return new File([await zip.generateAsync({type:"arraybuffer"})],"synthetic.zip",{type:"application/zip"});
 }
 describe("Backup v3 integrity and recovery preflight",()=>{
+  it("round-trips the four real UI transaction shapes with offline FX and default metadata",async()=>{
+    const rows = ([
+      { id:"income",type:"income",account_id:"acc-bank",total_amount:1000 },
+      { id:"transfer",type:"transfer",account_id:"acc-bank",to_account_id:"acc-octopus",total_amount:200 },
+      { id:"expense",type:"expense",account_id:"acc-octopus",total_amount:35 },
+      { id:"refund",type:"refund",account_id:"acc-octopus",total_amount:10 },
+    ] as const).map(row=>({...data.expenses[0],...row,...createFxSnapshot(row.total_amount,"HKD","HKD",FALLBACK_RATES,"offline")}));
+    const payload={...data,expenses:rows,accounts:DEFAULT_ACCOUNTS.map(a=>({...a,created_at:"2026-12-25T00:00:00Z"})),categories:[...BUILTIN_CATEGORIES,...INCOME_CATEGORIES]};
+    const checked=sanitizeBackupPayload(payload);
+    expect(checked.invalidRowsSkipped).toBe(0);
+    const {manifest,dataJson}=await buildBackupManifest(checked.data,[],"local");
+    const zip=new JSZip();zip.file("manifest.json",JSON.stringify(manifest));zip.file("data.json",dataJson);
+    const inspected=await inspectBackupFile(new File([await zip.generateAsync({type:"arraybuffer"})],"offline.zip"));
+    expect(inspected.data.expenses.map(e=>[e.type,e.total_amount,e.fx_rate_date])).toEqual(rows.map(e=>[e.type,e.total_amount,"offline"]));
+    expect(inspected.data.expenses[1]).toMatchObject({account_id:"acc-bank",to_account_id:"acc-octopus"});
+    expect(sanitizeBackupPayload({...data,expenses:[{...rows[0],fx_rate_date:"not-a-date"}]}).invalidRowsSkipped).toBe(1);
+  });
   it("round-trips data, income, reports, original and thumbnail hashes",async()=>{
     const result=await inspectBackupFile(await fixture());
     expect(result.manifest.schema_version).toBe(3);
