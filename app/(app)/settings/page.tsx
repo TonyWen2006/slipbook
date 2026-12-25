@@ -1,5 +1,6 @@
 "use client";
 
+import { BackupPasswordRequired, isEncryptedBackup } from "@/lib/backup-crypto";
 import { resolveMetadataConflict } from "@/lib/db/meta-sync";
 import type { MetaConflict } from "@/lib/db/meta-model";
 import { convertAmount } from "@/lib/exchange-rates";
@@ -156,6 +157,16 @@ export default function SettingsPage() {
   const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [exportingArchive, setExportingArchive] = useState(false);
+  const [encryptArchive, setEncryptArchive] = useState(false);
+  const [exportPassword, setExportPassword] = useState("");
+  const [exportPasswordConfirm, setExportPasswordConfirm] = useState("");
+  const [encryptedFile, setEncryptedFile] = useState<File | null>(null);
+  const [restorePassword, setRestorePassword] = useState("");
+  const [inspecting, setInspecting] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [replaceConfirm, setReplaceConfirm] = useState("");
+  const [resetBackupSaved, setResetBackupSaved] = useState(false);
+  const backupBusy = exportingArchive || inspecting || restoring;
   const [pendingArchive, setPendingArchive] = useState<InspectedArchive | null>(
     null
   );
@@ -326,67 +337,67 @@ export default function SettingsPage() {
     );
   };
 
-  const handleSignOut = async (wipeLocal: boolean) => {
+  const handleSignOut = async () => {
+    if (syncing || backupBusy) return;
+    setCloudSyncEnabled(false);
     if (isSupabaseConfigured()) {
       const supabase = createClient();
       await supabase.auth.signOut();
     }
-    setCloudSyncEnabled(false);
-    if (wipeLocal) await localClearAllData();
     setShowSignOutConfirm(false);
   };
 
   const handleExportFullArchive = async () => {
+    if(backupBusy || (encryptArchive && (exportPassword.length<12 || exportPassword!==exportPasswordConfirm))) return;
     setExportingArchive(true);
     setRestoreNotice(null);
     try {
-      const manifest = await exportFullArchiveZip(userId);
+      const manifest = await exportFullArchiveZip(userId,encryptArchive?exportPassword:undefined);
       markTaskDone("first_backup");
-      setRestoreNotice(
-        lang === "en"
-          ? `Exported full archive: ${manifest.counts.expenses} expenses & ${manifest.counts.images} receipt images.`
-          : `已导出完整备份包：含 ${manifest.counts.expenses} 笔账单与 ${manifest.counts.images} 张小票原图（带 manifest 校验）。`
-      );
-    } finally {
-      setExportingArchive(false);
-    }
+      setRestoreNotice(lang==="en"
+        ? "Backup prepared: "+manifest.counts.expenses+" ledger records, "+manifest.counts.images+" images. Confirm the file was saved outside the app."
+        : "备份已生成："+manifest.counts.expenses+" 条账本记录、"+manifest.counts.images+" 张凭证。请确认文件已保存在应用之外。");
+      setExportPassword("");setExportPasswordConfirm("");
+    } catch(err) {
+      setRestoreNotice(err instanceof Error?err.message:"Backup failed.");
+    } finally {setExportingArchive(false);}
   };
 
-  const handleSelectBackupFile = async (
-    e: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    setRestoreNotice(null);
+  const inspectSelectedBackup = async(file:File,password?:string) => {
+    setInspecting(true);setRestoreNotice(null);setPendingArchive(null);setReplaceConfirm("");
     try {
-      const inspected = await inspectBackupFile(file);
-      setPendingArchive(inspected);
-    } catch (err) {
-      setRestoreNotice(err instanceof Error ? err.message : "Invalid backup file.");
-    }
+      if(!password && await isEncryptedBackup(file)){
+        setEncryptedFile(file);return;
+      }
+      const inspected=await inspectBackupFile(file,password);
+      setPendingArchive(inspected);setEncryptedFile(null);setRestorePassword("");
+    } catch(err){
+      if(err instanceof BackupPasswordRequired)setEncryptedFile(file);
+      else setRestoreNotice(err instanceof Error?err.message:"Invalid backup file.");
+      setRestorePassword("");
+    }finally{setInspecting(false);}
   };
 
-  const handleConfirmRestore = async (mode: "merge" | "replace") => {
-    if (!pendingArchive) return;
-    if (!pendingArchive.checksumValid || syncing) return;
-    try {
+  const handleSelectBackupFile = async(e:React.ChangeEvent<HTMLInputElement>)=>{
+    const file=e.target.files?.[0];e.target.value="";
+    if(!file||backupBusy)return;
+    setEncryptedFile(null);setRestorePassword("");
+    await inspectSelectedBackup(file);
+  };
+
+  const handleConfirmRestore = async(mode:"merge"|"replace")=>{
+    if(!pendingArchive||!pendingArchive.checksumValid||syncing||backupBusy)return;
+    if(mode==="replace"&&(replaceConfirm.trim()!=="REPLACE"||pendingArchive.source==="legacy-json"||pendingArchive.manifest.schema_version<3||pendingArchive.invalidRowsSkipped>0||Boolean(pendingArchive.missingImageReferences)))return;
+    setRestoring(true);setRestoreNotice(null);
+    try{
       setCloudSyncEnabled(false);
-      const summary = await restoreFullArchive(
-        pendingArchive,
-        mode,
-        false,
-        userId
-      );
-      setPendingArchive(null);
-      setRestoreNotice(
-        lang === "en"
-          ? `Restored (${mode}): ${summary.expensesRestored} expenses, ${summary.imagesRestored} images (${summary.imagesDeduplicated} duplicates skipped).`
-          : `恢复完成（${mode === "merge" ? "去重合并" : "覆盖恢复"}）：${summary.expensesRestored} 笔账单、${summary.imagesRestored} 张图片（跳过 ${summary.imagesDeduplicated} 张重复图）。`
-      );
-    } catch (error) {
-      setRestoreNotice(error instanceof Error ? error.message : "Restore failed safely.");
-    }
+      const summary=await restoreFullArchive(pendingArchive,mode,false,userId);
+      setPendingArchive(null);setReplaceConfirm("");
+      setRestoreNotice((lang==="en"
+        ?"Restored "+summary.expensesRestored+" ledger records and "+summary.imagesRestored+" images. "+summary.existingSkipped+" existing records kept; "+summary.imagesDeduplicated+" images deduplicated. Cloud sync paused."
+        :"已恢复 "+summary.expensesRestored+" 条账本记录、"+summary.imagesRestored+" 张凭证；保留现有记录 "+summary.existingSkipped+" 条、图片去重 "+summary.imagesDeduplicated+" 张。云同步已暂停，请核对后重新开启。")+(summary.preferencesWarning?(lang==="en"?" Ledger restored but preferences could not be saved.":"账本已恢复，但偏好设置保存失败。"):""));
+    }catch(error){setRestoreNotice(error instanceof Error?error.message:"Restore failed safely.");}
+    finally{setRestoring(false);}
   };
 
   const handleResolveConflict = async (conflictId:string,choice:"local"|"remote")=>{
@@ -417,20 +428,21 @@ export default function SettingsPage() {
   };
 
   const handleSafeClearLocal = async () => {
-    if (resetConfirmInput.trim() !== "DELETE" || syncing) return;
+    if (resetConfirmInput.trim() !== "DELETE" || syncing || backupBusy || !resetBackupSaved) return;
+    setRestoring(true);
     try {
       if (await db.expenses.filter(e => e.user_id !== "local" && e.user_id !== userId).count()) throw new Error("Other account records exist in this browser. Reset blocked.");
       const bound = await db.sync_state.get("device-owner");
       if(bound && bound.value !== userId) throw new Error("Sign in to the original cloud account before resetting this ledger.");
-      if (expenses.length > 0) await exportFullArchiveZip(userId);
       setCloudSyncEnabled(false);
-      await localClearAllData();
+      if(navigator.locks) await navigator.locks.request("slipbook-cloud-sync",()=>localClearAllData());
+      else await localClearAllData();
     } catch (error) {
       setRestoreNotice(error instanceof Error ? error.message : "Local reset failed.");
       return;
-    }
+    } finally { setRestoring(false); }
     setShowResetConfirm(false);
-    setResetConfirmInput("");
+    setResetConfirmInput("");setResetBackupSaved(false);
   };
 
   return (
@@ -1004,25 +1016,19 @@ export default function SettingsPage() {
                 <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-secondary/40 p-2.5 text-xs">
                   <span>
                     {lang === "en"
-                      ? "Keep or clear local data?"
+                      ? "Sign out and keep your local data?"
                       : "退出时是否保留本机数据？"}
                   </span>
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => void handleSignOut(false)}
+                    onClick={() => void handleSignOut()}
+                    disabled={syncing||backupBusy}
                     className="h-7 text-xs"
                   >
                     {lang === "en" ? "Sign Out (Keep Local)" : "仅退出（保留本机）"}
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="destructive"
-                    onClick={() => void handleSignOut(true)}
-                    className="h-7 text-xs"
-                  >
-                    {lang === "en" ? "Sign Out & Wipe Local" : "退出并清空本机"}
-                  </Button>
+                  <Button size="sm" variant="ghost" onClick={()=>setShowSignOutConfirm(false)}>{lang==="en"?"Cancel":"取消"}</Button>
                 </div>
               )}
               {(syncMessage||syncError)&&<p className="text-xs text-muted-foreground">{syncMessage??syncError}</p>}
@@ -1098,118 +1104,51 @@ export default function SettingsPage() {
             </div>
           )}
 
-          <div className="flex flex-wrap gap-2 pt-1">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void handleExportFullArchive()}
-              disabled={exportingArchive}
-              className="gap-1.5 text-xs"
-            >
-              <Download className="h-3.5 w-3.5" />
-              {exportingArchive
-                ? lang === "en"
-                  ? "Packaging..."
-                  : "打包中..."
-                : lang === "en"
-                  ? "Full Backup (ZIP + Images)"
-                  : "导出全量备份包 (ZIP 含原图)"}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => exportExpensesCsv(expenses)}
-              disabled={expenses.length === 0}
-              className="gap-1.5 text-xs"
-            >
-              <Download className="h-3.5 w-3.5" />
-              {lang === "en" ? "Export CSV" : "导出表格 (CSV)"}
-            </Button>
-            <label className="relative inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border px-3 text-xs font-medium hover:bg-secondary overflow-hidden">
-              <Upload className="h-3.5 w-3.5 pointer-events-none" />
-              <span className="pointer-events-none">
-                {lang === "en" ? "Restore (ZIP / JSON)" : "恢复备份 (ZIP / JSON)"}
-              </span>
-              <input
-                type="file"
-                accept="application/zip,application/json,.zip,.json"
-                onChange={handleSelectBackupFile}
-                className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
-              />
+          <div className="space-y-2 border-t border-border pt-3">
+            <label className="flex items-center gap-2 text-xs font-medium">
+              <input type="checkbox" checked={encryptArchive} disabled={backupBusy} onChange={e=>{setEncryptArchive(e.target.checked);setExportPassword("");setExportPasswordConfirm("");}}/>
+              {lang==="en"?"Encrypt backup with password":"使用密码加密备份"}
             </label>
-          </div>
-
-          {restoreNotice && (
-            <p className="rounded-lg bg-secondary px-3 py-2 text-xs text-foreground">
-              {restoreNotice}
-            </p>
-          )}
-
-          {pendingArchive && (
-            <div className="rounded-xl border border-border bg-secondary/40 p-3.5 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold">
-                  {lang === "en" ? "Backup Preview" : "备份包校验预览"}
-                </span>
-                <span
-                  className={
-                    pendingArchive.checksumValid
-                      ? "text-emerald-700 font-medium"
-                      : "text-destructive font-medium"
-                  }
-                >
-                  {pendingArchive.checksumValid
-                    ? lang === "en"
-                      ? "SHA-256 Verified ✓"
-                      : "校验通过 ✓"
-                    : lang === "en"
-                      ? "Checksum Mismatch"
-                      : "校验不一致"}
-                </span>
+            {encryptArchive&&<div className="space-y-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <Input type="password" autoComplete="new-password" maxLength={256} value={exportPassword} onChange={e=>setExportPassword(e.target.value)} placeholder={lang==="en"?"Password (12+ characters)":"密码（至少 12 个字符）"} disabled={backupBusy}/>
+                <Input type="password" autoComplete="new-password" maxLength={256} value={exportPasswordConfirm} onChange={e=>setExportPasswordConfirm(e.target.value)} placeholder={lang==="en"?"Confirm password":"再次输入密码"} disabled={backupBusy}/>
               </div>
-              <p className="text-muted-foreground font-mono">
-                {pendingArchive.manifest.counts.expenses}{" "}
-                {lang === "en" ? "expenses" : "笔账单"} ·{" "}
-                {pendingArchive.manifest.counts.images}{" "}
-                {lang === "en" ? "images" : "张原图"} ·{" "}
-                {pendingArchive.manifest.counts.accounts}{" "}
-                {lang === "en" ? "accounts" : "个账户"} ·{" "}
-                {pendingArchive.manifest.counts.rules}{" "}
-                {lang === "en" ? "rules" : "条规则"} ·{" "}
-                {pendingArchive.manifest.counts.monthly_closures}{" "}
-                {lang === "en" ? "closures" : "次月结"}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  disabled={!pendingArchive.checksumValid || syncing}
-                  onClick={() => void handleConfirmRestore("merge")}
-                  className="h-7 text-xs"
-                >
-                  {lang === "en"
-                    ? "Merge (Deduplicate Images)"
-                    : "合并恢复（图片按 SHA-256 去重）"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!pendingArchive.checksumValid || pendingArchive.invalidRowsSkipped > 0 || syncing}
-                  onClick={() => void handleConfirmRestore("replace")}
-                  className="h-7 text-xs text-destructive border-destructive/30"
-                >
-                  {lang === "en" ? "Replace All Local Data" : "覆盖替换本机数据"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setPendingArchive(null)}
-                  className="h-7 text-xs"
-                >
-                  {lang === "en" ? "Cancel" : "取消"}
-                </Button>
-              </div>
+              <p className="text-xs text-muted-foreground">{lang==="en"?"Encrypted .slipbook files require the same password to restore. Passwords cannot be recovered. Encrypted ZIP limit: 100 MB.":"加密 .slipbook 文件必须使用原密码恢复，密码无法找回。加密包上限 100 MB。"}</p>
+            </div>}
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={()=>void handleExportFullArchive()} disabled={backupBusy||syncing||(encryptArchive&&(exportPassword.length<12||exportPassword!==exportPasswordConfirm))} className="gap-1.5 text-xs">
+                <Download className="h-3.5 w-3.5"/>{exportingArchive?(lang==="en"?"Packaging…":"正在打包…"):encryptArchive?(lang==="en"?"Encrypted full backup":"加密完整备份"):(lang==="en"?"Full backup (ZIP + images)":"完整备份（ZIP + 原图）")}
+              </Button>
+              <Button size="sm" variant="outline" onClick={()=>exportExpensesCsv(expenses)} disabled={expenses.length===0||backupBusy} className="gap-1.5 text-xs"><Download className="h-3.5 w-3.5"/>{lang==="en"?"Export CSV":"导出 CSV"}</Button>
+              <label className="relative inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border px-3 text-xs font-medium hover:bg-secondary overflow-hidden">
+                <Upload className="h-3.5 w-3.5 pointer-events-none"/><span>{inspecting?(lang==="en"?"Verifying…":"正在校验…"):(lang==="en"?"Restore backup":"恢复备份")}</span>
+                <input type="file" accept=".zip,.json,.slipbook,application/zip,application/json,application/octet-stream" disabled={backupBusy} onChange={handleSelectBackupFile} className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"/>
+              </label>
             </div>
-          )}
+            <p className="text-xs text-muted-foreground">{lang==="en"?"Full backup includes the real ledger, accounts, rules, statements, reports and receipt originals. Missing cloud images stop export instead of being silently omitted.":"完整备份包含真实账本、账户、规则、流水、报告及凭证原图。若云端凭证无法下载，备份会中止而不是静默遗漏。"}</p>
+          </div>
+          {encryptedFile&&<div className="rounded-xl border border-border p-3 space-y-2 text-xs">
+            <p className="font-medium">{lang==="en"?"Decrypt backup":"解锁加密备份"}</p>
+            <Input type="password" autoComplete="off" maxLength={256} value={restorePassword} onChange={e=>setRestorePassword(e.target.value)} placeholder={lang==="en"?"Backup password":"备份密码"} disabled={inspecting}/>
+            <div className="flex gap-2"><Button size="sm" disabled={!restorePassword||inspecting} onClick={()=>void inspectSelectedBackup(encryptedFile,restorePassword)}>{lang==="en"?"Verify password":"解锁并校验"}</Button><Button size="sm" variant="ghost" disabled={inspecting} onClick={()=>{setEncryptedFile(null);setRestorePassword("");}}>{lang==="en"?"Cancel":"取消"}</Button></div>
+          </div>}
+          {restoreNotice&&<p role="status" className="rounded-lg bg-secondary px-3 py-2 text-xs text-foreground">{restoreNotice}</p>}
+          {pendingArchive&&<div className="rounded-xl border border-border bg-secondary/40 p-3.5 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2"><span className="font-semibold">{lang==="en"?"Backup preview":"备份恢复预览"}</span>
+              <span className={pendingArchive.source==="legacy-json"?"text-amber-600":"text-emerald-700"}>{pendingArchive.source==="legacy-json"?(lang==="en"?"Legacy JSON (no original checksum)":"旧 JSON · 无原始校验值"):(lang==="en"?"Data and images verified":"账目及原图校验通过")}</span></div>
+            <p className="text-muted-foreground">v{pendingArchive.manifest.schema_version} · {pendingArchive.source==="legacy-json"?(lang==="en"?"Legacy import":"旧格式导入"):pendingArchive.manifest.exported_at.slice(0,19).replace("T"," ")}</p>
+            <p>{pendingArchive.data.expenses.length} {lang==="en"?"ledger records":"条账本记录"} · {pendingArchive.manifest.images.length} {lang==="en"?"images":"张原图"} · {pendingArchive.data.accounts.length} {lang==="en"?"accounts":"个账户"} · {pendingArchive.data.statement_txns.length} {lang==="en"?"statement rows":"条流水"} · {pendingArchive.data.reports?.length??0} {lang==="en"?"reports":"份报告"}</p>
+            {(pendingArchive.invalidRowsSkipped>0||Boolean(pendingArchive.missingImageReferences))&&<p className="text-amber-700">{lang==="en"?"Legacy backup is incomplete. Invalid rows: ":"旧备份不完整，无效记录："}{pendingArchive.invalidRowsSkipped} · {lang==="en"?"missing receipt references: ":"缺少凭证："}{pendingArchive.missingImageReferences??0}。{lang==="en"?"Merge only.":"仅支持合并恢复。"}</p>}
+            {pendingArchive.manifest.schema_version<3&&<p className="text-amber-700">{lang==="en"?"Older ZIP archives support merge only because they do not include every current data type.":"旧版 ZIP 未包含全部现有数据类型，仅支持合并恢复。"}</p>}
+            <p className="text-muted-foreground">{lang==="en"?"Merge adds missing records only; existing entries, settings and deletions are preserved. Sync pauses during restore.":"合并仅补充缺失记录，保留现有账单、设置和已知删除记录；恢复期间暂停云同步。"}</p>
+            <Button size="sm" disabled={syncing||backupBusy||!pendingArchive.checksumValid} onClick={()=>void handleConfirmRestore("merge")}>{restoring?(lang==="en"?"Restoring…":"正在恢复…"):(lang==="en"?"Merge missing records":"合并缺失记录")}</Button>
+            {pendingArchive.source!=="legacy-json"&&pendingArchive.manifest.schema_version>=3&&!pendingArchive.invalidRowsSkipped&&!pendingArchive.missingImageReferences&&<div className="border-t border-border pt-2 space-y-2">
+              <p className="text-destructive">{lang==="en"?"Replace deletes all current local ledger data, including unsynced records and sample data. Save a separate backup first, then type REPLACE.":"覆盖将删除当前全部本地账本数据，包括未同步账目及演示数据。请先另存一份备份，确认后输入 REPLACE。"}</p>
+              <div className="flex flex-wrap gap-2"><Input value={replaceConfirm} onChange={e=>setReplaceConfirm(e.target.value)} placeholder="REPLACE" className="w-32 h-8" disabled={backupBusy}/><Button size="sm" variant="destructive" disabled={syncing||backupBusy||replaceConfirm.trim()!=="REPLACE"} onClick={()=>void handleConfirmRestore("replace")}>{lang==="en"?"Replace local data":"覆盖本地数据"}</Button></div>
+            </div>}
+            <Button size="sm" variant="ghost" disabled={backupBusy} onClick={()=>{setPendingArchive(null);setReplaceConfirm("");}}>{lang==="en"?"Cancel":"取消"}</Button>
+          </div>}
 
           {/* Collapsible Advanced / Technical Controls (hidden from beginners by default) */}
           <div className="pt-2 border-t border-border">
@@ -1299,9 +1238,10 @@ export default function SettingsPage() {
                   <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-3 space-y-2 text-xs">
                     <p className="text-destructive font-medium">
                       {lang === "en"
-                        ? 'A full ZIP backup will download first. Type "DELETE" to confirm:'
+                        ? 'Save a separate full backup first. Type DELETE only after confirming it was saved:'
                         : '清空前会自动导出完整 ZIP 备份。请输入 DELETE 确认清空：'}
                     </p>
+                    <label className="flex items-center gap-2"><input type="checkbox" checked={resetBackupSaved} onChange={e=>setResetBackupSaved(e.target.checked)}/>{lang==="en"?"I have saved a backup outside the app":"我已将备份保存至应用之外"}</label>
                     <div className="flex items-center gap-2">
                       <Input
                         value={resetConfirmInput}
@@ -1312,7 +1252,7 @@ export default function SettingsPage() {
                       <Button
                         size="sm"
                         variant="destructive"
-                        disabled={resetConfirmInput.trim() !== "DELETE" || syncing}
+                        disabled={resetConfirmInput.trim() !== "DELETE" || syncing || backupBusy || !resetBackupSaved}
                         onClick={() => void handleSafeClearLocal()}
                         className="h-8 text-xs"
                       >
@@ -1323,7 +1263,7 @@ export default function SettingsPage() {
                         variant="ghost"
                         onClick={() => {
                           setShowResetConfirm(false);
-                          setResetConfirmInput("");
+                          setResetConfirmInput("");setResetBackupSaved(false);
                         }}
                         className="h-8 text-xs"
                       >
