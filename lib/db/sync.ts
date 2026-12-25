@@ -38,7 +38,21 @@ export function getLastSyncedAt(owner="local"):string|null{
   if(typeof window==="undefined"||owner==="local")return null;
   return localStorage.getItem(LAST_SYNCED_KEY+":"+owner);
 }
-export async function processOfflineExtractions(userId = "local", ledgerId = "local-default"): Promise<number> {
+const extractionFlights = new Map<string,Promise<number>>();
+export function processOfflineExtractions(userId = "local", ledgerId = "local-default"): Promise<number> {
+  const key=JSON.stringify([userId,ledgerId]);
+  const existing=extractionFlights.get(key);
+  if(existing)return existing;
+  const run=()=>drainOfflineExtractions(userId,ledgerId);
+  // Reconnect and foreground events may overlap, including across tabs. A
+  // billable OCR request should only be started by one worker per ledger.
+  const flight=(typeof navigator!=="undefined"&&navigator.locks
+    ?Promise.resolve(navigator.locks.request("slipbook-offline-extract:"+key,{ifAvailable:true},lock=>lock?run():Promise.resolve(0)))
+    :run()).finally(()=>extractionFlights.delete(key));
+  extractionFlights.set(key,flight);
+  return flight;
+}
+async function drainOfflineExtractions(userId: string, ledgerId: string): Promise<number> {
   if (typeof navigator !== "undefined" && !navigator.onLine) return 0;
 
   const pending = await db.expenses

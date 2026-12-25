@@ -164,7 +164,7 @@ export function LocalAppProvider({ children }: { children: React.ReactNode }) {
             pushed: 0,
             pulled: 0,
             conflicts: 0,
-            extractedOffline: await processOfflineExtractions(userId, onboarding.sandbox ? SANDBOX_LEDGER_ID : REAL_LEDGER_ID),
+            extractedOffline: extractOffline ? await processOfflineExtractions(userId, onboarding.sandbox ? SANDBOX_LEDGER_ID : REAL_LEDGER_ID) : 0,
           };
       setLastSyncedAt(getLastSyncedAt(userId));
       setSyncError(result.error??null);

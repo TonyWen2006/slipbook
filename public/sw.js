@@ -1,6 +1,7 @@
 const SHARE_CACHE_NAME = "receipt-share-target-v1";
 const SHARE_CACHE_KEY = "/__shared-receipt__";
-const APP_SHELL_CACHE = "slipbook-shell-v6";
+const APP_SHELL_CACHE = "slipbook-shell-v7";
+const OFFLINE_ROUTES = ["/dashboard", "/scan", "/expenses", "/inbox", "/assistant", "/insights", "/reconcile", "/settings", "/help"];
 
 self.addEventListener("install", () => {
   self.skipWaiting();
@@ -11,12 +12,11 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== APP_SHELL_CACHE && k !== SHARE_CACHE_NAME)
+          .filter((k) => k.startsWith("slipbook-shell-") && k !== APP_SHELL_CACHE)
           .map((k) => caches.delete(k))
       )
-    )
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
@@ -42,6 +42,8 @@ self.addEventListener("fetch", (event) => {
 
   // 3. Navigation requests: Network-First (8s timeout for mobile resume) -> cache fallback
   if (event.request.mode === "navigate") {
+    // Never cache auth/callback pages or navigation responses carrying query data.
+    if (!OFFLINE_ROUTES.includes(url.pathname)) return;
     event.respondWith(networkFirstNavigate(event.request));
     return;
   }
@@ -59,7 +61,7 @@ self.addEventListener("fetch", (event) => {
         if (cached) return cached;
         try {
           const res = await fetch(event.request);
-          if (res && res.ok) cache.put(event.request, res.clone());
+          if (res && res.ok) await cache.put(event.request, res.clone()).catch(() => {});
           return res;
         } catch {
           return new Response("", { status: 503 });
@@ -71,21 +73,30 @@ self.addEventListener("fetch", (event) => {
 
 async function networkFirstNavigate(request) {
   const cache = await caches.open(APP_SHELL_CACHE);
+  const url = new URL(request.url);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
     const res = await fetch(request, { signal: controller.signal });
-    clearTimeout(timer);
-    if (res && res.ok) {
-      cache.put(request, res.clone());
+    if (res.ok && !res.redirected && !url.search && res.headers.get("content-type")?.includes("text/html")) {
+      await cache.put(request, res.clone()).catch(() => {});
     }
     return res;
   } catch {
-    return (
-      (await cache.match(request)) ||
-      (await cache.match("/dashboard")) ||
-      new Response("Offline", { status: 503 })
-    );
+    // Returning dashboard HTML at /scan or /settings causes Next hydration and
+    // routing mismatches. Serve only the requested page; otherwise show a clear
+    // offline message with links to pages actually cached on this device.
+    const cached = await cache.match(request);
+    if (cached) return cached;
+    if (url.pathname === "/scan" && url.searchParams.get("source") === "share") {
+      const scan = await cache.match("/scan");
+      if (scan) return scan;
+    }
+    const available = [];
+    for (const route of OFFLINE_ROUTES) if (await cache.match(route)) available.push(route);
+    return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Slipbook Offline</title><style>body{font:16px system-ui,sans-serif;padding:32px;max-width:480px;margin:auto}a{display:block;padding:12px 0;color:inherit}</style><h1>Slipbook is offline / 当前离线</h1><p>This page is not cached yet. Your local ledger is not deleted. Reconnect or reopen a cached page below.</p><p>当前页面尚未缓存，已有本地账单不会被删除。请联网，或打开已缓存的页面。</p>${available.map(route=>`<a href="${route}">${route.slice(1)}</a>`).join("")}</html>`,{status:503,headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store"}});
+  } finally {
+    clearTimeout(timer);
   }
 }
 

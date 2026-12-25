@@ -1012,6 +1012,13 @@ export default function SettingsPage() {
                   {lang === "en" ? "Sign Out" : "退出账号"}
                 </Button>
               </div>
+              {!cloudSyncEnabled && (
+                <p className="text-xs text-muted-foreground" role="status">
+                  {lang === "en"
+                    ? "Signed in, but cloud sync is off. Click Local-Only above to enable sync; Sync Now will then become available."
+                    : "已登录，但云同步尚未开启。点击上方「纯本地模式」开启同步，即可使用「立即同步」。"}
+                </p>
+              )}
               {showSignOutConfirm && (
                 <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-secondary/40 p-2.5 text-xs">
                   <span>

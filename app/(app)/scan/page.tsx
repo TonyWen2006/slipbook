@@ -402,9 +402,8 @@ function ScanPageContent() {
           if (res.status === 429) {
             throw new Error("RATE_LIMIT");
           }
-          if (res.status === 500 || res.status === 503) {
-            throw new Error("UNCONFIGURED");
-          }
+          if (res.status === 504) throw new Error("TIMEOUT");
+          if (res.status === 500 || res.status === 503) throw new Error("UNAVAILABLE");
           throw new Error("EXTRACT_FAILED");
         }
 
@@ -437,13 +436,13 @@ function ScanPageContent() {
             ? lang === "en"
               ? "Daily or short-term scan limit reached (resets at midnight). You can fill in the form below right away."
               : "当前识别次数达到上限（次日 0 点恢复）。你可以直接填写下方表单保存。"
-            : code === "UNCONFIGURED"
+            : code === "UNAVAILABLE" || code === "TIMEOUT"
               ? lang === "en"
-                ? "Automatic scanning is not configured on this deployment. You can still enter expenses manually below."
+                ? "Automatic scanning is temporarily unavailable or timed out. Fill in the form manually and save before leaving."
                 : "当前部署尚未开启识别服务，你可以直接手动填写下方金额与商家。"
               : lang === "en"
-                ? "Could not read this photo clearly. Your photo is safely saved locally — fill in the fields below or pick a clearer photo."
-                : "这张图片暂未识别成功。你的照片已保存在本地，可以直接填写下方表单保存，或换一张更清晰的照片重试。"
+                ? "Could not read this photo clearly. Your photo remains in this form. Fill in the fields and save before leaving, or pick a clearer photo."
+                : "这张图片暂未识别成功。照片仍在当前表单，请填写并在离开前保存，或更换清晰照片。"
         );
         setInitialValues({
           type: "expense",

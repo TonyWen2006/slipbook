@@ -335,16 +335,6 @@ export async function localCreateExpense(
   validateConfirmedTransfer(input);
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
-  let localImageId: string | null = null;
-
-  if (options?.imageBlob) {
-    const savedImg = await saveLocalImage(
-      options.imageBlob,
-      options.imageHash || "",
-      options.thumbnailBlob ?? undefined
-    );
-    localImageId = savedImg.id;
-  }
 
   const syncAllowed = options?.cloudSyncEnabled && input.ledger_id !== "sandbox";
   const syncStatus = options?.pendingExtract
@@ -373,7 +363,7 @@ export async function localCreateExpense(
     notes: input.notes,
     tags: input.tags,
     receipt_image_path: null,
-    local_image_id: localImageId,
+    local_image_id: null,
     image_hash: options?.imageHash ?? null,
     perceptual_hash: options?.perceptualHash ?? null,
     match_status: input.match_status || "unmatched",
@@ -389,7 +379,7 @@ export async function localCreateExpense(
     updated_at: now,
   };
 
-  await db.transaction("rw", db.expenses, db.sync_queue, async () => {
+  await db.transaction("rw", db.expenses, db.sync_queue, db.receipt_images, async () => {
     if (expense.type === "refund" && expense.parent_id) {
       const parent = await db.expenses.get(expense.parent_id);
       if (!parent || parent.is_deleted || parent.status !== "confirmed" || (parent.type ?? "expense") !== "expense" ||
@@ -399,6 +389,8 @@ export async function localCreateExpense(
       const refunded = (await db.expenses.filter(e => e.parent_id === parent.id && e.type === "refund" && !e.is_deleted && e.status === "confirmed").toArray()).reduce((sum, e) => sum + Math.round(e.total_amount * 100), 0);
       if (Math.round(expense.total_amount * 100) <= 0 || refunded + Math.round(expense.total_amount * 100) > Math.round(parent.total_amount * 100)) throw new Error("Refund exceeds the remaining original expense");
     }
+    // Evidence and its ledger row must commit or roll back together.
+    if (options?.imageBlob) expense.local_image_id = (await saveLocalImage(options.imageBlob, options.imageHash || "", options.thumbnailBlob ?? undefined)).id;
     await db.expenses.put(expense);
     if (syncStatus === "pending" || syncStatus === "pending_extract") {
       await db.sync_queue.add({
@@ -431,16 +423,6 @@ export async function localCreateBatchExpenses(
   inputs.forEach(validateConfirmedTransfer);
   const now = new Date().toISOString();
 
-  let localImageId: string | null = null;
-  if (options?.imageBlob) {
-    const savedImg = await saveLocalImage(
-      options.imageBlob,
-      options.imageHash || "",
-      options.thumbnailBlob ?? undefined
-    );
-    localImageId = savedImg.id;
-  }
-
   const syncStatus = options?.cloudSyncEnabled && inputs.every((input) => input.ledger_id !== "sandbox") ? "pending" : "local_only";
 
   const records: Expense[] = inputs.map((input) => ({
@@ -463,7 +445,7 @@ export async function localCreateBatchExpenses(
     notes: input.notes,
     tags: input.tags,
     receipt_image_path: null,
-    local_image_id: localImageId,
+    local_image_id: null,
     image_hash: options?.imageHash ?? null,
     perceptual_hash: options?.perceptualHash ?? null,
     match_status: input.match_status || "unmatched",
@@ -479,7 +461,11 @@ export async function localCreateBatchExpenses(
     updated_at: now,
   }));
 
-  await db.transaction("rw", db.expenses, db.sync_queue, async () => {
+  await db.transaction("rw", db.expenses, db.sync_queue, db.receipt_images, async () => {
+    if (options?.imageBlob) {
+      const saved = await saveLocalImage(options.imageBlob, options.imageHash || "", options.thumbnailBlob ?? undefined);
+      for (const record of records) record.local_image_id = saved.id;
+    }
     await db.expenses.bulkPut(records);
     if (syncStatus === "pending") {
       await db.sync_queue.bulkAdd(
@@ -603,8 +589,11 @@ export async function localSaveBudget(
 }
 
 export async function localClearAllData(): Promise<void> {
-  await db.delete();
-  await db.open();
+  // Avoid deleting the IndexedDB database itself: another open tab can block
+  // deletion or retain a closed connection. Clear and reseed atomically instead.
+  await db.transaction("rw", db.tables, async () => {
+    await Promise.all(db.tables.map(table => table.clear()));
+    await ensureSeedData();
+  });
   if(typeof window!=="undefined"){for(const key of Object.keys(localStorage))if(key.startsWith("rt_last_synced_at_v4:"))localStorage.removeItem(key);}
-  await ensureSeedData();
 }
